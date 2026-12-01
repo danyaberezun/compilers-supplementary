@@ -8,7 +8,6 @@ import World;
 import State;
 import Expr;
 import Buffer;
-import Fun;
 
 -- Stack code printer. Takes a list of SM instructions, return its
 -- string representation.
@@ -60,7 +59,63 @@ fun fromLabel (env, lab) {
 -- Stack machine interpreter. Takes an environment, an SM-configuration and a program,
 -- returns a final configuration
 fun eval (env, c, insns) {
-  failure ("SM eval not implemented\n")
+  case c of
+    [stack, state, world] ->
+      case insns of
+        {} -> [stack, state, world]
+      | i : insns ->
+          case i of
+            LD (name) ->
+              eval (env, [state (name) : stack, state, world], insns)
+          | LDA (name) ->
+              eval (env, [name : stack, state, world], insns)
+          | ST (name) ->
+              case stack of
+                value : _ -> eval (env, [stack, state <- [name, value], world], insns)
+              esac
+          | STI ->
+              case stack of
+                value : name : tl ->
+                  eval (env, [value : tl, state <- [name, value], world], insns)
+              esac
+          | READ ->
+              case readWorld (world) of
+                [value, world1] -> eval (env, [value : stack, state, world1], insns)
+              esac
+          | WRITE ->
+              case stack of
+                value : tl -> eval (env, [tl, state, writeWorld (value, world)], insns)
+              esac
+          | CONST (n) ->
+              eval (env, [n : stack, state, world], insns)
+          | BINOP (op) ->
+              case stack of
+                r : l : tl -> eval (env, [evalOp (op, l, r) : tl, state, world], insns)
+              esac
+          | LABEL (_) ->
+              eval (env, c, insns)
+          | JMP (lab) ->
+              eval (env, c, fromLabel (env, lab))
+          | CJMP (cond, lab) ->
+              case stack of
+                value : tl ->
+                  eval (env, [tl, state, world],
+                        case cond of
+                          "nz" -> if value != 0 then fromLabel (env, lab) else insns fi
+                        | "z"  -> if value == 0 then fromLabel (env, lab) else insns fi
+                        esac)
+              esac
+          | DROP ->
+              case stack of
+                _ : tl -> eval (env, [tl, state, world], insns)
+              esac
+          | DUP ->
+              case stack of
+                value : _ -> eval (env, [value : stack, state, world], insns)
+              esac
+          esac
+      esac
+  esac
 }
 
 -- Runs a stack machine for a given input and a given program, returns an output
@@ -115,7 +170,120 @@ public fun compileSM (stmt) {
     | Var    (x)        -> [false, env, singletonBuffer (LD (x))]
     | Ref    (x)        -> [false, env, singletonBuffer (LDA (x))]
     | Const  (n)        -> [false, env, singletonBuffer (CONST (n))]
-    | _                 ->  failure ("compileSM not implemented\n")
+    | Read    (x)       -> [false, env, singletonBuffer (READ) <+ ST (x)]
+    | Write   (e)       ->
+        case env.genLabel of
+          [wLab, env1] ->
+            case compile (wLab, env1, e) of
+              [used, env2, code] -> [false, env2, code <+> label (wLab, used) <+ WRITE]
+            esac
+        esac
+    | Binop   (op, lhs, rhs) ->
+        case env.genLabels (2) of
+          [lLab, rLab, env1] ->
+            case compile (lLab, env1, lhs) of
+              [lUsed, env2, lCode] ->
+                case compile (rLab, env2, rhs) of
+                  [rUsed, env3, rCode] ->
+                    [false, env3,
+                     lCode <+> label (lLab, lUsed) <+> rCode <+> label (rLab, rUsed) <+ BINOP (op)]
+                esac
+            esac
+        esac
+    | Assn    (l, r) ->
+        case env.genLabels (2) of
+          [lLab, rLab, env1] ->
+            case compile (lLab, env1, l) of
+              [lUsed, env2, lCode] ->
+                case compile (rLab, env2, r) of
+                  [rUsed, env3, rCode] ->
+                    [false, env3,
+                     lCode <+> label (lLab, lUsed) <+> rCode <+> label (rLab, rUsed) <+ STI]
+                esac
+            esac
+        esac
+    | Seq     (s1, s2)  ->
+        case env.genLabel of
+          [s2Lab, env1] ->
+            case compile (s2Lab, env1, s1) of
+              [s2LabUsed, env2, s1Code] ->
+                case compile (lab, env2, s2) of
+                  [labUsed, env3, s2Code] ->
+                    [labUsed, env3, s1Code <+> label (s2Lab, s2LabUsed) <+> s2Code]
+                esac
+            esac
+        esac
+    | While   (e, s)    ->
+        case env.genLabels (2) of
+          [condLab, bodyLab, env1] ->
+            case compile (condLab, env1, s) of
+              [_, env2, bodyCode] ->
+                case env2.genLabel of
+                  [testLab, env3] ->
+                    case compile (testLab, env3, e) of
+                      [testUsed, env4, condCode] ->
+                        [false, env4,
+                         singletonBuffer (JMP (condLab))
+                         <+> label (bodyLab, true)
+                         <+> bodyCode
+                         <+> label (condLab, true)
+                         <+> condCode
+                         <+> label (testLab, testUsed)
+                         <+ CJMP ("nz", bodyLab)]
+                    esac
+                esac
+            esac
+        esac
+    | DoWhile (s, e)    ->
+        case env.genLabels (2) of
+          [condLab, bodyLab, env1] ->
+            case compile (condLab, env1, s) of
+              [_, env2, bodyCode] ->
+                case env2.genLabel of
+                  [testLab, env3] ->
+                    case compile (testLab, env3, e) of
+                      [testUsed, env4, condCode] ->
+                        [false, env4,
+                         label (bodyLab, true)
+                         <+> bodyCode
+                         <+> label (condLab, true)
+                         <+> condCode
+                         <+> label (testLab, testUsed)
+                         <+ CJMP ("nz", bodyLab)]
+                    esac
+                esac
+            esac
+        esac
+    | If      (e, s1, s2) ->
+        case env.genLabels (2) of
+          [elseLab, s2Lab, env1] ->
+            case compile (elseLab, env1, e) of
+              [elseLabUsed, env2, eCode] ->
+                case compile (lab, env2, s2) of
+                  [_, env3, s2Code] ->
+                    case compile (lab, env3, s1) of
+                      [_, env4, s1Code] ->
+                        [true, env4,
+                         eCode
+                         <+> label (elseLab, elseLabUsed)
+                         <+ CJMP ("z", s2Lab)
+                         <+> s1Code
+                         <+ JMP (lab)
+                         <+> label (s2Lab, true)
+                         <+> s2Code]
+                    esac
+                esac
+            esac
+        esac
+    | Ignore  (e)       ->
+        case env.genLabel of
+          [dropLab, env1] ->
+            case compile (dropLab, env1, e) of
+              [dropLabUsed, env2, eCode] ->
+                [false, env2, eCode <+> label (dropLab, dropLabUsed) <+ DROP]
+            esac
+        esac
+    | _                 -> failure ("compileSM not implemented\n")
     esac
   }
 
