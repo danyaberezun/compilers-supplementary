@@ -92,7 +92,7 @@ fun insnString (insn) {
   }
   
   case insn of
-    Cltd               -> "\tcqo\n"
+    Cqo                -> "\tcqo\n"
   | Set   (suf, s)     -> sprintf ("\tset%s\t%s\n", suf, s)
   | Sal   (s)          -> sprintf ("\tsalq\t%s\n", s)
   | IDiv  (s1)         -> sprintf ("\tidivq\t%s\n", opndString (s1))
@@ -333,9 +333,10 @@ fun stackOpnd (opnd) {
 -- Checks if an operand resides in memory
 fun memOpnd (opnd) {
   case opnd of
-    S (_) -> true
-  | M (_) -> true
-  | _     -> false
+    S (_)    -> true
+  | M (_)    -> true
+  | I (_, _) -> true
+  | _        -> false
   esac
 }
 
@@ -361,6 +362,62 @@ fun suffix (op) {
   esac
 }
 
+fun logicOp (op) {
+  case op of
+    "&&" -> true
+  | "!!" -> true
+  | _    -> false
+  esac
+}
+
+fun divOp (op) {
+  case op of
+    "/" -> true
+  | "%" -> true
+  | _   -> false
+  esac
+}
+
+fun arithOp (op) {
+  case op of
+    "+" -> true
+  | "-" -> true
+  | "*" -> true
+  | _   -> false
+  esac
+}
+
+fun doOp (op, src, dst) {
+  move (dst, rax) <+>
+  (if logicOp (op) then
+     move (src, rdx) <+
+     Binop ("cmp", L (0), rax) <+
+     Mov   (L (0), rax) <+
+     Set   ("ne", "%al") <+
+     Binop ("cmp", L (0), rdx) <+
+     Mov   (L (0), rdx) <+
+     Set   ("ne", "%dl") <+
+     Binop (op, rdx, rax)
+   else
+     if divOp (op) then
+       singletonBuffer (Cqo) <+
+       IDiv (src) <+>
+       (case op of
+          "%" -> singletonBuffer (Mov (rdx, rax))
+        | _   -> emptyBuffer ()
+        esac)
+     else
+       if arithOp (op) then
+         singletonBuffer (Binop (op, src, rax))
+       else
+         singletonBuffer (Binop ("cmp", src, rax)) <+
+         Mov (L (0), rax) <+
+         Set (suffix (op), "%al")
+       fi
+     fi
+   fi) <+> move (rax, dst)
+}
+
 -- Compiles stack machine code into a list of x86 instructions. Takes an environment
 -- and stack machine code, returns an updated environment and x86 code.
 fun compile (env, code) {
@@ -369,13 +426,59 @@ fun compile (env, code) {
       var code = scode <+ Meta ("# " ++ showSMInsn (i) ++ "\n");
         
       case i of
-        READ ->
+        READ             ->
           case env.allocate of
-            [s, env] -> [env, code <+ Call ("Lread") <+ Mov (rax, s)]
-          esac             
-      | WRITE ->
+            [s, env1] -> [env1, code <+ Call ("Lread") <+ Mov (rax, s)]
+          esac
+      | WRITE            ->
           case env.pop of
-            [s, env] -> [env, code <+ Mov (s, rdi) <+ Call ("Lwrite")]
+            [s, env1] -> [env1, code <+ Mov (s, rdi) <+ Call ("Lwrite")]
+          esac
+      | CONST (n)        ->
+          case env.allocate of
+            [s, env1] -> [env1, code <+> move (L (n), s)]
+          esac
+      | ST (name)        ->
+          case env.addGlobal (name).pop of
+            [from, env1] ->
+              case env1.push (from) of
+                env2 -> [env2, code <+> move (from, env1.loc (name))]
+              esac
+          esac
+      | STI              ->
+          case env.pop2 of
+            [s, rx, env1] ->
+              case env1.allocate of
+                [dst, env2] -> [env2, code <+> move (rx, rdx) <+> move (s, I (0, rdx)) <+> move (s, dst)]
+              esac
+          esac
+      | LD (name)        ->
+          case env.allocate of
+            [to, env1] -> [env1, code <+> move (env.loc (name), to)]
+          esac
+      | LDA (name)       ->
+          case env.addGlobal (name).allocate of
+            [s, env1] -> [env1, code <+ Lea (env1.loc (name), rax) <+> move (rax, s)]
+          esac
+      | BINOP (op)       ->
+          case env.pop2 of
+            [src, dst, env1] -> [env1.push (dst), code <+> doOp (op, src, dst)]
+          esac
+      | JMP (lab)        -> [env.setStack (lab).setBarrier, code <+ Jmp (lab)]
+      | LABEL (lab)      -> [if env.isBarrier then env.retrieveStack (lab) else env.setStack (lab) fi, code <+ Label (lab)]
+      | CJMP (cond, lab) ->
+          case env.pop of
+            [s, env1] -> [env1.setStack (lab), code <+> move (s, rax) <+ Binop ("cmp", L (0), rax) <+ CJmp (cond, lab)]
+          esac
+      | DROP             ->
+          case env.pop of
+            [_, env1] -> [env1, code]
+          esac
+      | DUP              ->
+          case env.peek of
+            s -> case env.allocate of
+                   [d, env1] -> [env1, code <+> move (s, d)]
+                 esac
           esac
       | _ -> failure ("codegeneration for instruction %s is not yet implemented\n", i.string)
         esac
