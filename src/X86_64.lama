@@ -478,7 +478,19 @@ fun savecode (env, nA) {
 -- 4. discard those parameters that were passed through stack from the stack;
 -- 5. restore saved live registers.         
 fun call (env, fLabel, nA) {
-  failure ("calls not implemented")
+  fun moveArgs(env, n) {
+      case n of
+        0 -> [env, emptyBuffer()]
+      | i -> let [arg, env] = env.pop in 
+              let [env, code] = env.moveArgs(i - 1) in 
+                [env, move(arg, env.loc(Arg (i - 1))) <+> code]
+      esac
+  }
+
+  let [pushs, pops] = env.savecode(nA) in
+    let [env, argsCode] = env.moveArgs(nA) in
+      let [x, env] = env.allocate in
+        [env, pushs <+> argsCode <+ Call (fLabel) <+ Binop ("+", L (max(0, nA - nRegArgs) * wordSize), rsp) <+> pops <+> move(rax, x)]
 }
 
 -- Gets a suffix for Set instruction from
@@ -508,12 +520,20 @@ fun opGroup (op) {
   esac
 }
 
+fun compileDivision(env, x, y, returnRemainder) {
+  singletonBuffer (Mov (x, rax)) <+ Mov (y, rbx)
+  <+> env.withRDX(
+    singletonBuffer (Cltd) <+ IDiv (rbx) 
+    <+ if returnRemainder then Mov (rdx, x) else  Mov (rax, x) fi
+  )
+}
+
 fun compileComparison (op, x, y) {
   singletonBuffer (Mov (x, rax)) <+ 
   Binop ("cmp", y, rax) <+
-  Set (suffix (op), "%dl") <+
-  Binop ("&&", L (1), rdx) <+
-  Mov (rdx, x)
+  Set (suffix (op), "%al") <+
+  Binop ("&&", L (1), rax) <+
+  Mov (rax, x)
 }
 
 fun doBinop (op, x, y) {
@@ -547,23 +567,27 @@ fun compile (env, code) {
         
       | BINOP(s) -> let [y, x, env] = env.pop2 in 
         case opGroup(s) of
-          "/" -> [env.push(x), code <+ Mov (x, rax) <+ Cltd <+ IDiv (y) <+ Mov (rax, x)]
-          | "%" -> [env.push(x), code <+ Mov (x, rax) <+ Cltd <+ IDiv (y) <+ Mov (rdx, x) ]
+          "/" -> [env.push(x), code <+> env.compileDivision(x, y, false)]
+          | "%" -> [env.push(x), code <+> env.compileDivision(x, y, true)]
           | "cmp" -> [env.push(x), code <+> compileComparison (s, x, y)]
           | "logical" -> [env.push(x), 
             code <+> compileComparison ("!=", x, L (0)) <+> compileComparison ("!=", y, L (0)) <+> doBinop (s, x, y)
           ]
           | _ -> [env.push(x), code <+> doBinop (s, x, y) ]
         esac
-      | LD(x) -> let [s, env] = env.addGlobal(x).allocate in [env, code <+> move (env.loc(x), s)]
-      | LDA(x) -> let [s, env] = env.addGlobal(x).allocate in [env, code <+ Lea (env.loc(x), s)]
-      | ST(x) -> let s = env.peek in [env.addGlobal(x), code <+> move (s, env.loc(x))]
+      | LD(x) -> let [s, env] = env.allocate in [env, code <+> move (env.loc(x), s)]
+      | LDA(x) -> let [s, env] = env.allocate in [env, code <+ Lea (env.loc(x), s)]
+      | ST(x) -> let s = env.peek in [env, code <+> move (s, env.loc(x))]
       | STI -> let [s, rx, env] = env.pop2 in [env.push(s), code <+> move (s, I(0, rx))]
       | CONST(n) -> let [s, env] = env.allocate in [env, code <+> move (L (n), s)]
       | LABEL(l) -> [env.retrieveStack(l), code <+ Label (l)]
       | JMP(l) -> [env.setStack(l), code <+ Jmp (l)]
       | CJMP(s, l) -> let [z, env] = env.pop in [env.setStack(l), code <+ Mov(z, rax) <+ Binop ("cmp", L (0), rax) <+ CJmp (s, l)]
       | DROP -> let [_, env] = env.pop in [env, code]
+      | END -> let [env, endCode] = env.epilogue in [env, code <+> endCode]
+      | BEGIN (f, a, l) -> let env = env.enterFunction(f, a, l) in [env, code <+> prologue(f)]
+      | CALL (f, n) -> let [env, callCode] = env.call(f, n) in [env, code <+> callCode]
+      | GLOBAL (x) -> [env.addGlobal(x), code]
       esac
     }, [env, emptyBuffer ()], code)
 }
