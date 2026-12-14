@@ -25,7 +25,7 @@ var regs = ["%rdi", "%rsi", "%rdx", "%rcx",
 -- We can not freely operate with all register; only with 13 by now;
 -- we also notify that the 6 first register are used to
 -- pass arguments to a function
-var nRegs    = regs.length - 4,
+var nRegs    = regs.length - 4 - 5,
     nRegArgs = 6;
 
 -- For convenience we define the following synonyms for the registers: 
@@ -478,7 +478,32 @@ fun savecode (env, nA) {
 -- 4. discard those parameters that were passed through stack from the stack;
 -- 5. restore saved live registers.         
 fun call (env, fLabel, nA) {
-  failure ("calls not implemented")
+  fun args (env, n, code) {
+    if n == 0 then [env, code]
+    else
+      let [arg, env] = env.pop in
+      if n > nRegArgs then args (env, n-1, code <+ Push (arg))
+      else
+        let [env, code] = args (env, n-1, code) in
+        let dst = R (n-1) in
+        [env, if compare (arg, dst) == 0 then code else code <+ Mov (arg, dst) fi]
+      fi
+    fi
+  }
+
+  var nStack = max (0, nA-nRegArgs);
+  var pad = (min (env.stackDepth - nA, nRegs+1) + nStack) % 2;
+  let [save, restore] = savecode (env, nA) in
+  let [env, code] = args (env, nA, if pad == 0 then save else save <+ Binop ("-", L (wordSize), rsp) fi) in
+  let cleanup = (nStack + pad) * wordSize in
+  let code = code <+ Call (fLabel) in
+  [env, (if cleanup == 0 then code else code <+ Binop ("+", L (cleanup), rsp) fi) <+> restore]
+}
+
+fun callResult (env, fLabel, nA) {
+  let [env, code] = call (env, fLabel, nA) in
+  let [dst, env] = env.allocate in
+  [env, code <+ Mov (rax, dst)]
 }
 
 -- Gets a suffix for Set instruction from
@@ -494,9 +519,91 @@ fun suffix (op) {
   esac
 }
 
+fun arithmetic (op, left, right) {
+  if memOpnd (left) then
+    move (left, rax) <+ Binop (op, right, rax) <+ Mov (rax, left)
+  else singletonBuffer (Binop (op, right, left))
+  fi
+}
+
+fun setResult (cond, dst) {
+  singletonBuffer (Mov (L (0), rax)) <+ Set (cond, "%al") <+ Mov (rax, dst)
+}
+
+fun truth (dst) {
+  singletonBuffer (Binop ("cmp", L (0), dst)) <+> setResult ("ne", dst)
+}
+
+fun division (env, left, right, result) {
+  let [divisor, code] =
+    if compare (right, rdx) == 0 then [r11, move (right, r11)]
+    else [right, emptyBuffer ()]
+    fi
+  in
+  withRDX (env, code <+ Mov (left, rax) <+ Cltd <+ IDiv (divisor) <+ Mov (result, left))
+}
+
+fun binary (env, op, left, right) {
+  case op of
+    "+"  -> arithmetic (op, left, right)
+  | "-"  -> arithmetic (op, left, right)
+  | "*"  -> arithmetic (op, left, right)
+  | "/"  -> division (env, left, right, rax)
+  | "%"  -> division (env, left, right, rdx)
+  | "!!" -> arithmetic (op, left, right) <+> truth (left)
+  | "&&" -> truth (left) <+> truth (right) <+> arithmetic (op, left, right)
+  | cmp  ->
+      (if memOpnd (left) && memOpnd (right) then
+         move (left, rax) <+ Binop ("cmp", right, rax)
+       else singletonBuffer (Binop ("cmp", right, left))
+       fi) <+> setResult (suffix (cmp), left)
+  esac
+}
+
+fun storeIndirect (env, address, value) {
+  if memOpnd (address) then
+    withRDX (env, move (address, rax) <+ Mov (value, rdx) <+ Mov (rdx, I (0, rax)) <+ Mov (rdx, address))
+  elif memOpnd (value) then
+    move (value, rax) <+ Mov (rax, I (0, address)) <+ Mov (rax, address)
+  else singletonBuffer (Mov (value, I (0, address))) <+ Mov (value, address)
+  fi
+}
+
 -- Compiles stack machine code into a list of x86 instructions. Takes an environment
 -- and stack machine code, returns an updated environment and x86 code.
 fun compile (env, code) {
+  var nHomes = 0;
+
+  fun location (env, alloc) {
+    case alloc of
+      Arg (i) -> if i < nRegArgs then env.loc (Loc (i)) else env.loc (alloc) fi
+    | Loc (i) -> env.loc (Loc (nHomes+i))
+    | _       -> env.loc (alloc)
+    esac
+  }
+
+  fun homeArgs (env, i, code) {
+    if i == nHomes then code
+    else homeArgs (env, i+1, code <+ Mov (R (i), location (env, Arg (i))))
+    fi
+  }
+
+  fun finish (env, code) {
+    var name = env.currentFunction;
+    var slots = env.getStackSize;
+    var size = if slots == 0 then env.staticSize else slots fi;
+    let [env, code] =
+      if compare (name, "main") == 0 then [env, code]
+      elif stackOpnd (env.peek) then
+        let [src, env] = env.pop in
+        [env.push (rax), code <+ Mov (src, rax)]
+      else [env, code]
+      fi
+    in
+    let [env, endCode] = epilogue (env) in
+    [env, code <+> endCode <+ Meta (sprintf ("\t.set\t%s.aligned_SIZE,\t%d\n", name, ((size+1)/2) * 2 * wordSize))]
+  }
+
   foldl (
     fun ([env, scode], i) {
       var code = scode <+ Meta ("# " ++ showSMInsn (i) ++ "\n");
@@ -505,7 +612,7 @@ fun compile (env, code) {
       
       case i of      
         READ ->
-          let [env, callCode] = call (env, "Lread", 0) in
+          let [env, callCode] = callResult (env, "Lread", 0) in
 	  [env, code <+> callCode]
       | WRITE ->
           let [env, callCode] = call (env, "Lwrite", 1) in
@@ -519,7 +626,52 @@ fun compile (env, code) {
          -- 2. generate epilogue for END instruction.
       *)
         
-      | _ -> failure ("codegeneration for instruction %s is not yet implemented\n", i.string)
+      | CALL (f, n) ->
+          let [env, callCode] = callResult (env, f, n) in
+          [env, code <+> callCode]
+      | BEGIN (f, na, nl) ->
+          nHomes := min (na, nRegArgs);
+          let name = if compare (f, "main") == 0 then f else ".L" ++ f fi in
+          let env = env.enterFunction (name, 0, nl+nHomes) in
+          [env, code <+> homeArgs (env, 0, prologue (name ++ ".aligned"))]
+      | END -> finish (env, code)
+      | GLOBAL (x) -> [env.addGlobal (x), code]
+      | CONST (n) ->
+          let [dst, env] = env.allocate in
+          [env,
+           if memOpnd (dst) && (n < -2147483648 !! n > 2147483647) then
+             code <+ Mov (L (n), rax) <+ Mov (rax, dst)
+           else code <+ Mov (L (n), dst)
+           fi]
+      | LD (x) ->
+          let [dst, env] = env.allocate in
+          [env, code <+> move (location (env, x), dst)]
+      | LDA (x) ->
+          let [dst, env] = env.allocate in
+          let src = location (env, x) in
+          [env,
+           if memOpnd (dst) then code <+ Lea (src, rax) <+ Mov (rax, dst)
+           else code <+ Lea (src, dst)
+           fi]
+      | ST (x) -> [env, code <+> move (env.peek, location (env, x))]
+      | STI ->
+          let [value, address, env] = env.pop2 in
+          [env.push (address), code <+> storeIndirect (env, address, value)]
+      | BINOP (op) ->
+          let [right, left, env] = env.pop2 in
+          [env.push (left), code <+> binary (env, op, left, right)]
+      | DUP ->
+          let src = env.peek in
+          let [dst, env] = env.allocate in
+          [env, code <+> move (src, dst)]
+      | DROP ->
+          let [_, env] = env.pop in
+          [env, code]
+      | LABEL (l) -> [if env.isBarrier then env.retrieveStack (l) else env fi, code <+ Label (l)]
+      | JMP (l) -> [env.setStack (l).setBarrier, code <+ Jmp (l)]
+      | CJMP (c, l) ->
+          let [src, env] = env.pop in
+          [env.setStack (l), code <+ Binop ("cmp", L (0), src) <+ CJmp (c, l)]
       esac
     }, [env, emptyBuffer ()], code)
 }
