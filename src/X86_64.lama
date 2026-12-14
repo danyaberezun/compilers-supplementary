@@ -7,6 +7,63 @@ import Buffer;
 import Fun;
 import Manifest;
 
+fun opGroup(op) {
+    case op of 
+      "<"  -> COMPARE
+    | "<=" -> COMPARE
+    | "==" -> COMPARE
+    | "!=" -> COMPARE
+    | ">"  -> COMPARE
+    | ">=" -> COMPARE
+    | "!!" -> LOGIC
+    | "&&" -> LOGIC
+    | "/"  -> DIVISION
+    | "%"  -> DIVISION
+    | _    -> OTHER
+    esac
+}
+
+fun compileCmp(op, lhs, rhs) {
+    singletonBuffer(Mov (lhs, rax))
+    <+ Binop ("cmp", rhs, rax)
+    <+ Set (suffix(op), "%al")
+    <+ Binop ("&&", L (1), rax)
+    <+ Mov (rax, lhs)
+}
+
+
+fun compileOtherOp(op, lhs, rhs) {
+    singletonBuffer(Mov (lhs, rax))
+    <+ Binop (op, rhs, rax)
+    <+ Mov (rax, lhs)
+}
+
+fun compileDivision(env, op, lhs, rhs) {
+    env.withRDX(
+        singletonBuffer(Mov (lhs, rax))
+        <+ Mov (rhs, rbx) 
+        <+ Cltd
+        <+ IDiv (rbx)
+        <+ Mov (case op of "%" -> rdx | _ -> rax esac, lhs)
+    )
+}
+
+fun compileLogic(op, lhs, rhs) {
+    compileCmp("!=", lhs, L (0))
+    <+> compileCmp("!=", rhs, L (0))
+    <+> compileOtherOp(op, lhs, rhs)
+}
+
+fun compileBinop(env, op, lhs, rhs) {
+    case opGroup(op) of
+      COMPARE  -> compileCmp(op, lhs, rhs)
+    | OTHER    -> compileOtherOp(op, lhs, rhs)
+    | DIVISION -> compileDivision(env, op, lhs, rhs)
+    | LOGIC    -> compileLogic(op, lhs, rhs)
+    | _        -> failure ("compileBinop fail")
+    esac
+}
+
 fun min (x, y) {
   if x > y then y else x fi
 }
@@ -451,6 +508,16 @@ fun move (from, to) {
   fi
 }
 
+fun moveMany(env, n) {
+    if n == 0
+        then [env, emptyBuffer()]
+        else 
+        let [arg, env] = env.pop in
+        let [env, code] = moveMany(env, n- 1) in 
+            [env, move(arg, env.loc(Arg (n - 1))) <+> code]
+        fi
+}
+
 -- Gets push/pops for live registers (as buffers in
 -- a proper order)
 fun savecode (env, nA) {
@@ -478,7 +545,10 @@ fun savecode (env, nA) {
 -- 4. discard those parameters that were passed through stack from the stack;
 -- 5. restore saved live registers.         
 fun call (env, fLabel, nA) {
-  failure ("calls not implemented")
+  let [pushs, pops] = env.savecode(nA) in
+  let [env, code] = env.moveMany(nA) in
+  let [pos, env] = env.allocate in
+    [env, pushs <+> code <+ Call (fLabel) <+ Binop ("+", L (max (0, nA - nRegArgs) * wordSize), rsp) <+> pops <+> move (rax, pos)]
 }
 
 -- Gets a suffix for Set instruction from
@@ -518,7 +588,20 @@ fun compile (env, code) {
          --    env.enterFunction to create a proper environment;
          -- 2. generate epilogue for END instruction.
       *)
-        
+      | BINOP (op)      -> let [rhs, lhs, env] = env.pop2 in [env.push(lhs), code <+> compileBinop(env, op, lhs, rhs)]
+      | LD (name)       -> let [pos, env] = env.allocate in [env, code <+> move (env.loc(name), pos)]
+      | LDA (name)      -> let [pos, env] = env.allocate in [env, code <+ Lea (env.loc(name), pos)]
+      | ST (name)       -> [env, code <+> move (env.peek, env.loc(name))]
+      | STI             -> let [from, to, env] = env.pop2 in [env.push(from), code <+> move (from, I (0, to))]
+      | CONST (n)       -> let [pos, env] = env.allocate in [env, code <+> move (L (n), pos)]
+      | LABEL (l)       -> [if env.isBarrier then env.retrieveStack(l) else env.setStack(l) fi, code <+ Label (l)]
+      | JMP   (l)       -> [env.setStack(l).setBarrier, code <+ Jmp (l)]
+      | CJMP (op, l)    -> let [x, env] = env.pop in [env.setStack(l), code <+ Mov (x, rax) <+ Binop ("cmp", L (0), rax) <+ CJmp (op, l)]
+      | DROP            -> let [_, env] = env.pop in [env, code]
+      | BEGIN (f, a, l) -> [env.enterFunction(f, a, l), code <+> prologue(f)]
+      | END             -> let [env, end] = env.epilogue in [env, code <+> end]
+      | CALL (f, n)     -> let [env, call] = env.call(f, n) in [env, code <+> call]
+      | GLOBAL (n)      -> [env.addGlobal(n), code]
       | _ -> failure ("codegeneration for instruction %s is not yet implemented\n", i.string)
       esac
     }, [env, emptyBuffer ()], code)
