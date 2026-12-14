@@ -119,7 +119,51 @@ fun eval (env, w, insns) {
   -- Core interpreter: takes a configuration and a program, returns a configuration
   (* Assignment *)
   fun eval (c@[st, cst, s, w], insns) {
-    failure ("SM interpreter is not implemented\n")
+    case insns of
+      READ : rest ->
+        let [value, w] = readWorld (w) in
+        eval ([value : st, cst, s, w], rest)
+    | WRITE : rest ->
+        let value : st = st in
+        eval ([st, cst, s, writeWorld (value, w)], rest)
+    | BINOP (op) : rest ->
+        let right : left : st = st in
+        eval ([evalOp (op, left, right) : st, cst, s, w], rest)
+    | LD (loc) : rest -> eval ([lookup (s, loc) : st, cst, s, w], rest)
+    | LDA (loc) : rest -> eval ([loc : st, cst, s, w], rest)
+    | ST (loc) : rest ->
+        assign (s, loc, st.hd);
+        eval (c, rest)
+    | STI : rest ->
+        let value : loc : st = st in
+        assign (s, loc, value);
+        eval ([value : st, cst, s, w], rest)
+    | CONST (value) : rest -> eval ([value : st, cst, s, w], rest)
+    | DUP : rest -> eval ([st.hd : st, cst, s, w], rest)
+    | DROP : rest -> eval ([st.tl, cst, s, w], rest)
+    | LABEL (_) : rest -> eval (c, rest)
+    | JMP (lab) : _ -> eval (c, fromLabel (env, lab))
+    | CJMP (cond, lab) : rest ->
+        let value : st = st in
+        let jump = case cond of "z" -> value == 0 | "nz" -> value != 0 esac in
+        eval ([st, cst, s, w], if jump then fromLabel (env, lab) else rest fi)
+    | GLOBAL (name) : rest ->
+        assign (s, Glb (name), 0);
+        eval (c, rest)
+    | CALL (name, _) : rest ->
+        eval ([st, [s, rest] : cst, s, w], fromLabel (env, name))
+    | BEGIN (_, n, locals) : rest ->
+        let [st, values] = take (st, n) in
+        let frame@[args, _] = makeState (n, locals) in
+        foldl (fun (i, value) {args[i] := value; i+1}, 0, values);
+        eval ([st, cst, frame, w], rest)
+    | END : _ ->
+        case cst of
+          {} -> c
+        | [frame, rest] : cst -> eval ([st, cst, frame, w], rest)
+        esac
+    | {} -> c
+    esac
   }
   (* End *)
 
@@ -375,13 +419,96 @@ public fun compileSM (stmt) {
     esac
   }
 
+  fun compileBefore (env, exprs) {
+    let [lab, env] = genLabel (env) in
+    let [used, env, code] = compileMany (lab, env, exprs) in
+    [env, code <+> label (lab, used)]
+  }
+
+  fun functionResult (body) {
+    case body of
+      Skip -> Const (0)
+    | Seq (first, last) -> Seq (first, functionResult (last))
+    | If (cond, thenBr, elseBr) -> If (cond, functionResult (thenBr), functionResult (elseBr))
+    | Scope (defs, body) -> Scope (defs, functionResult (body))
+    | _ -> body
+    esac
+  }
+
+  fun compileScope (lab, env, defs, body) {
+    let [env, init] = foldl (fun ([env, init], def) {
+      case def of
+        Var (names) -> foldl (fun ([env, init], name) {
+          let env = addVar (env, name) in
+          [env, if isGlobal (env)
+                then init <+ GLOBAL (name)
+                else init <+ CONST (0) <+ ST (lookupVar (env, name)) <+ DROP
+                fi]
+        }, [env, init], names)
+      | Fun (name, args, _) ->
+          let [f, env] = genFunLabel (env, name) in
+          [addFun (env, name, if isGlobal (env) then f else "." ++ f fi, args.size), init]
+      esac
+    }, [beginScope (env), emptyBuffer ()], defs) in
+    let env = foldl (fun (env, def) {
+      case def of
+        Fun (name, args, body) ->
+          let Fun (f, _) = lookupFun (env, name) in
+          rememberFun (env, f, args, functionResult (body))
+      | Var (_) -> env
+      esac
+    }, env, defs) in
+    let [used, env, code] = compile (lab, env, body) in
+    [used, endScope (env), init <+> code]
+  }
+
   fun compile (lab, env, stmt) {
     case stmt of
       Skip              -> [false, env, emptyBuffer ()]
-    | Var    (x)        -> [false, env, singletonBuffer (LD (x))]
-    | Ref    (x)        -> [false, env, singletonBuffer (LDA (x))]
+    | Var    (x)        -> [false, env, singletonBuffer (LD (lookupVar (env, x)))]
+    | Ref    (x)        -> [false, env, singletonBuffer (LDA (lookupVar (env, x)))]
     | Const  (n)        -> [false, env, singletonBuffer (CONST (n))]
-    | _                 -> failure ("compileSM not implemented\n")
+    | Ignore (e) ->
+        let [env, code] = compileBefore (env, {e}) in
+        [false, env, code <+ DROP]
+    | Binop (op, left, right) ->
+        let [env, code] = compileBefore (env, {left, right}) in
+        [false, env, code <+ BINOP (op)]
+    | Assn (left, right) ->
+        let [env, code] = compileBefore (env, {left, right}) in
+        [false, env, code <+ STI]
+    | Seq (first, second) -> compileMany (lab, env, {first, second})
+    | Read (name) ->
+        [false, env, singletonBuffer (READ) <+ ST (lookupVar (env, name)) <+ DROP]
+    | Write (e) ->
+        let [env, code] = compileBefore (env, {e}) in
+        [false, env, code <+ WRITE]
+    | If (cond, thenBr, elseBr) ->
+        let [elseLab, env] = genLabel (env) in
+        let [env, condCode] = compileBefore (env, {cond}) in
+        let [_, env, thenCode] = compile (lab, env, thenBr) in
+        let [_, env, elseCode] = compile (lab, env, elseBr) in
+        [true, env, condCode <+ CJMP ("z", elseLab) <+> thenCode <+ JMP (lab)
+                             <+ LABEL (elseLab) <+> elseCode]
+    | While (cond, body) ->
+        let [loop, env] = genLabel (env) in
+        let [env, condCode] = compileBefore (env, {cond}) in
+        let [_, env, bodyCode] = compile (loop, env, body) in
+        [true, env, singletonBuffer (LABEL (loop)) <+> condCode <+ CJMP ("z", lab)
+                                                  <+> bodyCode <+ JMP (loop)]
+    | DoWhile (body, cond) ->
+        let [loop, env] = genLabel (env) in
+        let [env, code] = compileBefore (env, {body, cond}) in
+        [false, env, singletonBuffer (LABEL (loop)) <+> code <+ CJMP ("nz", loop)]
+    | Scope (defs, body) -> compileScope (lab, env, defs, body)
+    | Call (name, args) ->
+        let Fun (f, n) = lookupFun (env, name) in
+        if n != args.size then error (sprintf ("wrong number of arguments for %s", name), getLoc (name)) fi;
+        let [env, code] = case args of
+          {} -> [env, emptyBuffer ()]
+        | _ -> compileBefore (env, args)
+        esac in
+        [false, env, code <+ CALL (f, n)]
     esac
   }
 
