@@ -12,6 +12,22 @@ import Lexer;
 import Expr;
 import Buffer;
 
+fun todo (what) {
+  failure ("TODO: " ++ what)
+}
+
+var cjmp = {
+  ["z", infix ==],
+  ["nz", infix !=]
+};
+
+
+fun evalCjmp(op, v, done, els) {
+     case assoc(cjmp, op) of 
+        Some (f) -> if f (v,0) then done() else els() fi
+    esac
+}
+
 -- Stack code printer. Takes a list of SM instructions, return its
 -- string representation.
 public fun showSMInsn (i) {
@@ -119,7 +135,37 @@ fun eval (env, w, insns) {
   -- Core interpreter: takes a configuration and a program, returns a configuration
   (* Assignment *)
   fun eval (c@[st, cst, s, w], insns) {
-    failure ("SM interpreter is not implemented\n")
+    case insns of
+      READ              : rst      -> let [x, w] = readWorld(w) in eval([x:st, cst, s, w], rst)
+    | WRITE             : rst      -> 
+        let x:st = st in
+        let w = writeWorld(x, w) in 
+            eval([st, cst, s, w], rst)
+    | BINOP  (op)       : rst      -> let y:x:st = st in eval([evalOp(op, x, y):st, cst, s, w], rst)
+    | LD     (x)        : rst      -> eval([lookup(s, x):st, cst, s, w], rst)
+    | LDA    (x)        : rst      -> eval([x:st, cst, s, w], rst)
+    | ST     (x)        : rst      -> let v:_ = st in s.assign(x,v); eval(c, rst)
+    | STI               : rst      -> let v:x:st = st in s.assign(x,v); eval([v:st, cst, s, w], rst)
+    | CONST  (n)        : rst      -> eval([n:st, cst, s, w], rst)
+    | LABEL  (s)        : rst      -> eval(c, rst)
+    | JMP    (l)        : rst      -> eval(c, env.fromLabel(l))
+    | CJMP   (c, l)     : rst      -> 
+        let x:st = st in
+        let done = fun() { env.fromLabel(l) } in
+        let els = fun() { rst } in
+            eval([st, cst, s,w], evalCjmp(c, x, done, els))
+    | CALL   (f, n)     : rst      -> eval([st, [s,rst]:cst, s, w], env.fromLabel(f))
+    | BEGIN  (f, a, l)  : rst      ->
+        let [st, args] = take(st, a) in 
+        let [_, locs] = makeState(a,l) in
+            eval([st, cst, [listArray(args), locs], w], rst)
+    | GLOBAL (x)        : rst      -> eval(c, rst)
+    | END               : rst      -> case cst of {} -> c | [s, rst]:cst -> eval([st,cst,s,w], rst) esac
+    | DUP               : rst      -> todo("DUP")   
+    | DROP              : rst      -> let _:st = st in eval([st, cst, s,w], rst)
+    | {}                           -> failure ("empty insns")
+    | _                            -> failure ("match fail")
+    esac
   }
   (* End *)
 
@@ -323,6 +369,43 @@ fun addVars (env, names) {
   foldl (fun (env, name) {addVar (env, name)}, env, names)
 }
 
+fun traverseScope (env, defs) {
+    case defs of
+      {} -> env
+    | Var (names) : dfs -> 
+        let env = addVars(env, names) in
+            traverseScope(env, dfs)
+    | Fun (name, args, body) : dfs -> 
+        let [funLab, env] = env.genFunLabel(name) in
+        let env = env.addFun(name, funLab, args.size) in
+            traverseScope(env, dfs)
+    esac
+}
+
+fun getGlobals (env, defs) {
+    fun iter (defs) {
+        case defs of 
+          {} -> emptyBuffer()
+        | Var (names) : dfs -> 
+            let lst = listBuffer(map (fun (name) { GLOBAL (name) }, names )) in
+            lst <+> iter(dfs)
+        | Fun (_, _, _) : dfs -> iter(dfs)
+        esac
+    }
+    if env.isGlobal then iter(defs) else emptyBuffer() fi
+}
+
+fun rememberFuns(env, defs) {
+    case defs of 
+      {} -> env
+    | Var(_) : dfs -> rememberFuns(env, dfs)
+    | Fun (name, args, body) : dfs -> 
+        let Fun (lab, _) = env.lookupFun(name) in
+        let env = env.rememberFun(lab, args, body) in
+            rememberFuns(env, dfs)
+    esac
+}
+
 -- Compiles an expression into a stack machine code.
 -- Takes an expression, returns a list of stack machine
 -- instructions.
@@ -362,6 +445,7 @@ public fun compileSM (stmt) {
   fun compileMany (lab, env, exprs) {
     case exprs of
       {e}    -> compile (lab, env, e)
+    | {} -> [false, env, emptyBuffer()]
     | e : es ->
         case env.genLabel of
           [eLab, env] ->
@@ -375,13 +459,96 @@ public fun compileSM (stmt) {
     esac
   }
 
+
+  -- lab -- label goes strictly after current statement
+
   fun compile (lab, env, stmt) {
     case stmt of
       Skip              -> [false, env, emptyBuffer ()]
-    | Var    (x)        -> [false, env, singletonBuffer (LD (x))]
-    | Ref    (x)        -> [false, env, singletonBuffer (LDA (x))]
+    | Var    (x)        -> [false, env, singletonBuffer (LD (env.lookupVar(x)))]
+    | Ref    (x)        -> [false, env, singletonBuffer (LDA (env.lookupVar(x)))]
     | Const  (n)        -> [false, env, singletonBuffer (CONST (n))]
-    | _                 -> failure ("compileSM not implemented\n")
+    | Assn   (lhs, rhs) -> 
+        let [rhsLab, stiLab, env] = env.genLabels(2) in
+        let [rhsLabUsed, env, code1] = compile (rhsLab, env, lhs) in
+        let [stiLabUsed, env, code2] = compile (stiLab, env, rhs) in
+            [false, env, code1  <+> label(rhsLab, rhsLabUsed) <+> code2 <+> label(stiLab, stiLabUsed) <+ STI ]
+    | Seq    (lhs, rhs) -> 
+        let [lab2, env] = env.genLabel in
+        let [lab2Used, env, code1] = compile (lab2, env, lhs) in
+        let [labUsed, env, code2] = compile (lab, env, rhs) in
+            [labUsed, env, code1 <+> label(lab2, lab2Used) <+> code2]
+    | Read   (name)     ->  [false, env, singletonBuffer (READ) <+ ST (env.lookupVar(name))] -- NOTE: Could be STI?
+    | Write  (value)    -> 
+        let [lab, env] = env.genLabel in -- NOTE: Why do I even need this label?
+        let [labUsed, env, code] = compile (lab, env, value) in
+            [false, env, code <+> label(lab, labUsed) <+ WRITE] 
+    | Ignore (value)   -> 
+        let [lab, env] = env.genLabel in
+        let [labUsed, env, code] = compile (lab, env, value) in
+            [false, env, code <+> label(lab, labUsed) <+ DROP]
+    | Binop (op, lhs, rhs) -> 
+        let [lhsLab, rhsLab, env] = env.genLabels(2) in
+        let [lhsLabUsed, env, code1] = compile (lhsLab, env, lhs) in
+        let [rhsLabUsed, env, code2] = compile (rhsLab, env, rhs) in 
+            [false, env, code1 <+> label(lhsLab, lhsLabUsed) <+> code2 <+> label(rhsLab, rhsLabUsed) <+ BINOP (op)]
+    | Scope (lst, e) -> 
+        let scope = env.beginScope in
+        let scope = traverseScope(scope, lst) in
+        let globals = getGlobals(scope, lst) in
+        let scope = rememberFuns(scope, lst) in 
+        let [labUsed, scope, code] = compile (lab, scope, e) in
+        let env = scope.endScope in
+            [labUsed, env, globals <+> code]
+    | Call (name, expr) -> 
+        let [callLab, env] = env.genLabel in
+        let Fun (funLab, cnt) = env.lookupFun(name) in 
+        if cnt != expr.size 
+            then failure ("unexpected") 
+            else 
+                let [callLabUsed, env, argsCode]= compileMany(callLab, env, expr) in
+                        [false, env, argsCode <+> label(callLab, callLabUsed) <+ CALL (funLab, cnt)]
+        fi
+    | If (cond, tr, fls) -> 
+        let [condLab, trLab, env] = env.genLabels(2) in
+        let [condLabUsed, env, condCode] = compile (condLab, env, cond) in
+        let [_, env, trCode] = compile (lab, env, tr) in
+        let [_, env, flsCode] = compile (lab, env, fls) in
+        [true, env,
+            condCode 
+            <+> label (condLab, condLabUsed) 
+            <+ CJMP ("z", trLab) 
+            <+> trCode 
+            <+ JMP (lab) 
+            <+> label (trLab, true) 
+            <+> flsCode
+        ]
+    | While (cond, body) -> 
+        let [bodyLab, condLab, clouseLab, env] = env.genLabels(3) in
+        let [clLabUsed, env, cond] = compile (clouseLab, env, cond) in 
+        let [_, env, body] = compile (condLab, env, body) in
+            [false, env, 
+                singletonBuffer(JMP (condLab)) 
+                <+> label (bodyLab, true) 
+                <+> body
+                <+> label (condLab, true) 
+                <+> cond 
+                <+> label (clouseLab, clLabUsed)
+                <+ CJMP ("nz", bodyLab)
+            ]
+    | DoWhile (body, cond) ->
+        let [bodyLab, condLab, clouseLab, env] = env.genLabels(3) in
+        let [clLabUsed, env, cond] = compile (clouseLab, env, cond) in 
+        let [_, env, body] = compile (condLab, env, body) in
+            [false, env, 
+                label (bodyLab, true) 
+                <+> body
+                <+> label (condLab, true) 
+                <+> cond 
+                <+> label (clouseLab, clLabUsed)
+                <+ CJMP ("nz", bodyLab)
+            ]
+    | _                -> failure ("compileSM not implemented\n")
     esac
   }
 
