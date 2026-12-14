@@ -57,31 +57,53 @@ public fun evalOp (op, l, r) {
 
 fun eval (c@[s, w], expr) {
   case expr of 
-      Assn (e1, e2)        -> let [c, ref] = eval (c, e1) in 
+      Assn (e1, e2)        -> let [c, Ref (ident)] = eval (c, e1) in 
                               let [[s, w], vl] = eval (c, e2) in 
-                              [[s <- [ref, vl], w], vl]
+                              checkVar (s, ident);
+                              [[s <- [ident, Var (vl)], w], vl]
 
-    | Seq(e1, e2)          -> eval (eval (c, e1)[0], e2)         
+    | Seq(e1, e2)          -> let [c, _] = eval (c, e1) in eval (c, e2)
     | Skip                 -> [c, Void]
-    | Read(ident)          -> let [vl, nw] = readWorld (w) in [[s <- [ident, vl], nw], Void]    
+    | Read(ident)          -> let [vl, nw] = readWorld (w) in 
+                              checkVar (s, ident);
+                              [[s <- [ident, Var (vl)], nw], Void]    
+
     | Write(e)             -> let [[s, w], vl] = eval (c, e) in 
                               let nw = writeWorld(vl, w) in [[s, nw], Void]
 
     | If(cond, th, el)     -> let [c, condV] = eval (c, cond) in 
-                              if condV then let [c, thV] = eval (c, th) in [c, thV] 
-                              else let [c, elV] = eval (c, el) in [c, elV]
-                              fi
+                              case condV of
+                                0 -> eval (c, el)
+                              | _ -> eval (c, th)
+                              esac
 
     | While(cond, body)    -> let [c, condV] = eval (c, cond) in
-                              if condV then let [c, _] = eval (c, body) in eval (c, While(cond, body)) 
-                              else [c, Void]
-                              fi 
+                              case condV of
+                                0 -> [c, Void]
+                              | _ -> let [c, _] = eval (c, body) in eval (c, expr)
+                              esac
 
-    | DoWhile(body, cond)  -> let [c, _] = eval (c, body) in eval(c, While(cond, body))
-    | Var(ident)           -> [c, s (ident)] 
-    | Ref(ident)           -> [c, ident] 
+    | DoWhile(body, cond)  -> let [c, _] = eval (c, body) in 
+                              let [c, condV] = eval (c, cond) in
+                              case condV of
+                                0 -> [c, Void]
+                              | _ -> eval (c, expr)
+                              esac
+
+    | Var(ident)           -> checkVar (s, ident);
+                              let Var (vl) = s.lookup (ident) in
+                              [c, vl]
+
+    | Ref(ident)           -> [c, Ref (ident)] 
     | Const(const)         -> [c, const]
-    | Binop(op, e1, e2)    -> let [c, {a, b}] = evalList (c, {e1, e2}) in [c, evalOp (op, a, b)] 
+    | Binop(op, e1, e2)    -> let [c, lVal] = eval (c, e1) in 
+                              let [c, rVal] = eval (c, e2) in 
+                              [c, evalOp (op, lVal, rVal)] 
+
+    | Scope(decls, body)   -> let [[ns, nw], res] = eval ([registerDecls (enterScope (s), decls), w], body) in
+                              [[leaveScope (ns), nw], res]
+
+    | Call(fnName, actuals)-> invokeFunction (c, fnName, actuals)
     | Ignore(e)            -> let [nc, _] = eval (c, e) in [nc, Void]
   esac
 }
@@ -112,6 +134,39 @@ fun addNames (state, names) {
 -- Helper function: adds a function in current scope
 fun addFunction (state, name, args, body) {
   state.addName (name, Fun (args, body))
+}
+
+-- registers variable and function declarations in a scope
+fun registerDecls (curState, declList) {
+  foldl (fun (accState, item) {
+           case item of
+             Var (varList)              -> addNames (accState, varList)
+           | Fun (fnIdent, formals, fnBody) -> addFunction (accState, fnIdent, formals, fnBody)
+           esac
+         },
+         curState,
+         declList)
+}
+
+-- binds formal parameters to evaluated argument values
+fun populateLocals (frameState, fnIdent, formals, argVals) {
+  case [formals, argVals] of
+    [{}, {}]               -> frameState
+  | [fHead : fTail, vHead : vTail] ->
+      populateLocals (addName (frameState, fHead, Var (vHead)), fnIdent, fTail, vTail)
+  | _                      -> error (sprintf ("wrong number of arguments for %s", fnIdent), getLoc (fnIdent))
+  esac
+}
+
+-- evaluates a function call in its own frame
+fun invokeFunction (cfg, fnIdent, actualExprs) {
+  let [curSt, _] = cfg in
+  checkFun (curSt, fnIdent);
+  let Fun (formals, fnBody) = curSt.lookup (fnIdent) in
+  let [[callerSt, curWorld], argVals] = evalList (cfg, actualExprs) in
+  let frameSt = populateLocals (enterFunction (callerSt), fnIdent, formals, argVals) in
+  let [[exitFrame, nextWorld], retVal] = eval ([frameSt, curWorld], fnBody) in
+  [[leaveFunction (callerSt, getGlobal (exitFrame)), nextWorld], retVal]
 }
                                         
 -- Evaluates a list of expressions, properly threading a configurations.
