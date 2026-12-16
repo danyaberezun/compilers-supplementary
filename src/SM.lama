@@ -118,8 +118,75 @@ fun eval (env, w, insns) {
 
   -- Core interpreter: takes a configuration and a program, returns a configuration
   (* Assignment *)
+  fun fillArgs (arr, i, values) {
+    case values of
+      {}       -> skip
+    | v : vs   -> arr[i] := v; fillArgs (arr, i + 1, vs)
+    esac
+  }
+
   fun eval (c@[st, cst, s, w], insns) {
-    failure ("SM interpreter is not implemented\n")
+    case insns of
+      {} -> c
+    | i : rest ->
+        case i of
+          READ ->
+            case readWorld (w) of
+              [x, w1] -> eval ([x : st, cst, s, w1], rest)
+            esac
+        | WRITE ->
+            case st of
+              x : st1 -> eval ([st1, cst, s, writeWorld (x, w)], rest)
+            esac
+        | BINOP  (op) ->
+            case st of
+              y : x : st1 -> eval ([evalOp (op, x, y) : st1, cst, s, w], rest)
+            esac
+        | LD     (loc) -> eval ([lookup (s, loc) : st, cst, s, w], rest)
+        | LDA    (loc) -> eval ([loc : st, cst, s, w], rest)
+        | ST     (loc) ->
+            case st of
+              v : _ -> assign (s, loc, v); eval (c, rest)
+            esac
+        | STI ->
+            case st of
+              v : loc : st1 -> assign (s, loc, v); eval ([v : st1, cst, s, w], rest)
+            esac
+        | CONST  (n) -> eval ([n : st, cst, s, w], rest)
+        | LABEL  (_) -> eval (c, rest)
+        | JMP    (l) -> eval (c, fromLabel (env, l))
+        | CJMP   (cond, l) ->
+            case st of
+              v : st1 ->
+                case cond of
+                  "z"  -> eval ([st1, cst, s, w], if v == 0 then fromLabel (env, l) else rest fi)
+                | "nz" -> eval ([st1, cst, s, w], if v != 0 then fromLabel (env, l) else rest fi)
+                esac
+            esac
+        | CALL   (f, _) -> eval ([st, [s, rest] : cst, s, w], fromLabel (env, f))
+        | BEGIN  (_, a, l) ->
+            case take (st, a) of
+              [st1, values] ->
+                case makeState (a, l) of
+                  [args, locs] -> fillArgs (args, 0, values); eval ([st1, cst, [args, locs], w], rest)
+                esac
+            esac
+        | GLOBAL (x) -> assign (s, Glb (x), 0); eval (c, rest)
+        | END ->
+            case cst of
+              {}               -> c
+            | [s1, rest1] : cst1 -> eval ([st, cst1, s1, w], rest1)
+            esac
+        | DUP ->
+            case st of
+              x : _ -> eval ([x : st, cst, s, w], rest)
+            esac
+        | DROP ->
+            case st of
+              _ : st1 -> eval ([st1, cst, s, w], rest)
+            esac
+        esac
+    esac
   }
   (* End *)
 
@@ -358,17 +425,106 @@ public fun compileSM (stmt) {
     else emptyBuffer ()
     fi
   }
-  
+
+  fun functionResult (body) {
+    case body of
+      Skip              -> Const (0)
+    | Seq (first, last) -> Seq (first, functionResult (last))
+    | If (cond, t, f)   -> If (cond, functionResult (t), functionResult (f))
+    | Scope (ds, b)     -> Scope (ds, functionResult (b))
+    | _                 -> body
+    esac
+  }
+
+  fun addVarsDef (env, names) {
+    case names of
+      {} -> [env, emptyBuffer ()]
+    | name : rest ->
+        case addVar (env, name) of
+          env1 ->
+            case addVarsDef (env1, rest) of
+              [env2, code2] ->
+                if isGlobal (env1)
+                then [env2, singletonBuffer (GLOBAL (name)) <+> code2]
+                else case lookupVar (env2, name) of
+                       loc -> [env2, (singletonBuffer (CONST (0)) <+ ST (loc) <+ DROP) <+> code2]
+                     esac
+                fi
+            esac
+        esac
+    esac
+  }
+
+  fun addDefs (env, defs) {
+    case defs of
+      {} -> [env, emptyBuffer ()]
+    | def : rest ->
+        case def of
+          Var (names) ->
+            case addVarsDef (env, names) of
+              [env1, code1] ->
+                case addDefs (env1, rest) of
+                  [env2, code2] -> [env2, code1 <+> code2]
+                esac
+            esac
+        | Fun (name, args, _) ->
+            case genFunLabel (env, name) of
+              [fLabel, env1] ->
+                case addDefs (addFun (env1, name, fLabel, args.size), rest) of
+                  [env2, code2] -> [env2, code2]
+                esac
+            esac
+        esac
+    esac
+  }
+
+  fun rememberDefs (env, defs) {
+    case defs of
+      {} -> env
+    | def : rest ->
+        case def of
+          Var (_) -> rememberDefs (env, rest)
+        | Fun (name, args, body) ->
+            case lookupFun (env, name) of
+              Fun (fLabel, _) ->
+                rememberDefs (rememberFun (env, fLabel, args, functionResult (body)), rest)
+            esac
+        esac
+    esac
+  }
+
+  fun compileScope (lab, env, defs, body) {
+    case addDefs (beginScope (env), defs) of
+      [env1, initCode] ->
+        case rememberDefs (env1, defs) of
+          env2 ->
+            case compile (lab, env2, body) of
+              [labUsed, env3, code] -> [labUsed, endScope (env3), initCode <+> code]
+            esac
+        esac
+    esac
+  }
+
+  fun compileBefore (env, exprs) {
+    case genLabel (env) of
+      [lab, env1] ->
+        case compileMany (lab, env1, exprs) of
+          [used, env2, code] -> [env2, code <+> label (lab, used)]
+        esac
+    esac
+  }
+
   fun compileMany (lab, env, exprs) {
     case exprs of
-      {e}    -> compile (lab, env, e)
+      {}     -> [false, env, emptyBuffer ()]
+    | {e}    -> compile (lab, env, e)
     | e : es ->
-        case env.genLabel of
-          [eLab, env] ->
-            case compile (eLab, env, e) of
-              [eUsed, env, eCode] ->
-                 case compileMany (lab, env, es) of
-                   [labUsed, env, esCode] -> [labUsed, env, eCode <+> label (eLab, eUsed) <+> esCode]
+        case genLabel (env) of
+          [eLab, env1] ->
+            case compile (eLab, env1, e) of
+              [eUsed, env2, eCode] ->
+                 case compileMany (lab, env2, es) of
+                   [labUsed, env3, esCode] -> [labUsed, env3, eCode <+> label (eLab, eUsed) <+> esCode]
                  esac
             esac
         esac
@@ -378,10 +534,81 @@ public fun compileSM (stmt) {
   fun compile (lab, env, stmt) {
     case stmt of
       Skip              -> [false, env, emptyBuffer ()]
-    | Var    (x)        -> [false, env, singletonBuffer (LD (x))]
-    | Ref    (x)        -> [false, env, singletonBuffer (LDA (x))]
+    | Var    (x)        -> [false, env, singletonBuffer (LD (lookupVar (env, x)))]
+    | Ref    (x)        -> [false, env, singletonBuffer (LDA (lookupVar (env, x)))]
     | Const  (n)        -> [false, env, singletonBuffer (CONST (n))]
-    | _                 -> failure ("compileSM not implemented\n")
+    | Read   (name)     -> [false, env, singletonBuffer (READ) <+ ST (lookupVar (env, name))]
+    | Write  (e)        ->
+        case compileBefore (env, {e}) of
+          [env1, code] -> [false, env1, code <+ WRITE]
+        esac
+    | Ignore (e)        ->
+        case compileBefore (env, {e}) of
+          [env1, code] -> [false, env1, code <+ DROP]
+        esac
+    | Binop  (op, l, r) ->
+        case compileBefore (env, {l, r}) of
+          [env1, code] -> [false, env1, code <+ BINOP (op)]
+        esac
+    | Assn   (l, r)     ->
+        case compileBefore (env, {l, r}) of
+          [env1, code] -> [false, env1, code <+ STI]
+        esac
+    | Seq    (s1, s2)   -> compileMany (lab, env, {s1, s2})
+    | If     (cond, tr, fls) ->
+        case genLabel (env) of
+          [elseLab, env1] ->
+            case compileBefore (env1, {cond}) of
+              [env2, condCode] ->
+                case compile (lab, env2, tr) of
+                  [_, env3, trCode] ->
+                    case compile (lab, env3, fls) of
+                      [_, env4, flsCode] ->
+                        [true, env4,
+                         condCode <+ CJMP ("z", elseLab) <+> trCode <+ JMP (lab)
+                         <+ LABEL (elseLab) <+> flsCode]
+                    esac
+                esac
+            esac
+        esac
+    | While  (cond, body) ->
+        case genLabel (env) of
+          [loopLab, env1] ->
+            case compileBefore (env1, {cond}) of
+              [env2, condCode] ->
+                case compile (loopLab, env2, body) of
+                  [_, env3, bodyCode] ->
+                    [true, env3,
+                     singletonBuffer (LABEL (loopLab)) <+> condCode
+                     <+ CJMP ("z", lab) <+> bodyCode <+ JMP (loopLab)]
+                esac
+            esac
+        esac
+    | DoWhile (body, cond) ->
+        case genLabel (env) of
+          [loopLab, env1] ->
+            case compileBefore (env1, {body, cond}) of
+              [env2, code] ->
+                [false, env2,
+                 singletonBuffer (LABEL (loopLab)) <+> code <+ CJMP ("nz", loopLab)]
+            esac
+        esac
+    | Scope  (defs, body) -> compileScope (lab, env, defs, body)
+    | Call   (name, args) ->
+        case lookupFun (env, name) of
+          Fun (fLabel, n) ->
+            if n != args.size
+            then error (sprintf ("wrong number of arguments for %s", name), getLoc (name))
+            else case args of
+                   {} -> [false, env, singletonBuffer (CALL (fLabel, n))]
+                 | _  ->
+                     case compileBefore (env, args) of
+                       [env1, code] -> [false, env1, code <+ CALL (fLabel, n)]
+                     esac
+                 esac
+            fi
+        esac
+    | _ -> failure ("compileSM not implemented\n")
     esac
   }
 
