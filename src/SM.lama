@@ -128,7 +128,37 @@ fun eval (env, w, insns) {
 
   -- Core interpreter: takes a configuration and a program, returns a configuration
   fun eval (c@[st, cst, s, w], insns) {
-    failure ("SM interpreter is not implemented\n")
+    case insns of
+        BINOP(op) : p -> let y : x : st1 = st in eval([evalOp(op, x, y) : st1, cst, s, w], p)
+        | LD(x) : p -> let n = s.lookup(x) in eval([n : st, cst, s, w], p)
+        | LDA(x) : p -> eval([x : st, cst, s, w], p)
+        | STI : p -> let z : x : st1 = st in s.assign(x, z); eval([z : st1, cst, s, w], p)
+        | CONST(n) : p -> eval([n : st, cst, s, w], p)
+        | LABEL (_) : p -> eval(c, p)
+        | JMP (l) : p -> eval(c, env.fromLabel(l))
+        | CJMP (suff, l) : p -> let z : st1 = st in c := [st1, cst, s, w];
+                                case suff of
+                                  "z" -> if z == 0 then eval(c, env.fromLabel(l)) else eval(c, p) fi
+                                  | "nz" -> if z != 0 then eval(c, env.fromLabel(l)) else eval(c, p) fi
+                                esac
+        | DROP : p -> let x : st1 = st in eval([st1, cst, s, w], p)
+        | END : _ -> case cst of
+                      [s1, q] : cst1 -> eval([st, cst1, s1, w], q)
+                      | _ -> c
+                     esac
+        | BEGIN (_, a, l) : p -> let [st1, sArgs] = st.take(a) in 
+                                  eval([st1, cst, [listArray(sArgs), initArray(l, fun (_) {0})], w], p)
+        | CALL (f, n) : p -> eval([st, [s, p] : cst, s, w], env.fromLabel(f))
+        | GLOBAL (x) : p -> eval(c, p)
+        | STRING (x) : p -> eval([x : st, cst, s, w], p)
+        | ARRAY (n) : p -> let [st1, elems] = st.take(n) in eval([listArray(elems) : st1, cst, s, w], p)
+        | SEXP (_, n) : p -> let [st1, elems] = st.take(n) in eval([listArray(elems) : st1, cst, s, w], p)
+        | STA : p -> let v : i : a : st1 = st in a[i] := v; eval([v : st1, cst, s, w], p)
+        | ELEM : p -> let i : a : st1 = st in eval([a[i] : st1, cst, s, w], p)
+        | BUILTIN (f, n) : p -> let [st1, args] = st.take(n) in 
+                                  let [v, w1] = evalBuiltin(f, args, w) in eval([v : st1, cst, s, w1], p)
+        | _ -> c
+    esac
   }
   
   
@@ -403,17 +433,149 @@ public fun compileSM (stmt) {
     else emptyBuffer ()
     fi
   }
-  
-  fun compile (lab, env, stmt) {
+
+  fun storeInsn (stmt) {
     case stmt of
-      Skip              -> [false, env, emptyBuffer ()]
-    | Var    (x)        -> [false, env, singletonBuffer (LD (x))]
-    | Ref    (x)        -> [false, env, singletonBuffer (LDA (x))]
-    | Const  (n)        -> [false, env, singletonBuffer (CONST (n))]
-    | _                 ->  failure ("compileSM not implemented\n")
+      Ref (_) -> STI
+    | ElemRef (_,_) -> STA
+    | Seq (_, s) -> storeInsn (s)
+    | If (_, s, _) -> storeInsn (s)
+    esac
+  }
+  
+  fun compileMany (lab, env, exprs) {
+    case exprs of
+      {e}    -> compile (lab, env, e)
+    | e : es ->
+        case env.genLabel of
+          [eLab, env] ->
+            case compile (eLab, env, e) of
+              [eUsed, env, eCode] ->
+                 case compileMany (lab, env, es) of
+                   [labUsed, env, esCode] -> [labUsed, env, eCode <+> label (eLab, eUsed) <+> esCode]
+                 esac
+            esac
+        esac
+    | _ -> [false, env, emptyBuffer ()]
     esac
   }
 
+  fun compile (lab, env, stmt) {
+    case stmt of
+      Skip              -> [false, env, emptyBuffer ()]
+    | Var    (x)        -> [false, env, singletonBuffer (LD (env.lookupVar(x)))]
+    | Ref    (x)        -> [false, env, singletonBuffer (LDA (env.lookupVar(x)))]
+    | Const  (n)        -> [false, env, singletonBuffer (CONST (n))]
+    | Binop (op, l, r)  -> let [rLab, binopLab, env] = env.genLabels(2) in
+                            let [rLabUsed, env, lCode] = compile (rLab, env, l) in
+                              let [binopLabUsed, env, rCode] = compile (binopLab, env, r) in
+                                [false, env, lCode <+> label (rLab, rLabUsed) <+> rCode <+> label (binopLab, binopLabUsed) <+ BINOP (op)]
+    | Ignore (e)        -> let [dropLab, env] = env.genLabel in 
+                            let [dropLabUsed, env, eCode] = compile (dropLab, env, e) in 
+                              [false, env, eCode <+> label (dropLab, dropLabUsed) <+ DROP]
+    | Assn  (x, e)   -> let [eLab, stiLab, env] = env.genLabels(2) in
+                          let [eLabUsed, env, xCode] = compile (eLab, env, x) in 
+                            let [stiLabUsed, env, eCode] = compile (stiLab, env, e) in 
+                              [false, env, xCode <+> label (eLab, eLabUsed) <+> eCode <+> label (stiLab, stiLabUsed) <+ storeInsn(x)]
+    | Seq   (s1, s2) ->
+        case env.genLabel of
+          [s2Lab, env] ->
+             case compile (s2Lab, env, s1) of
+               [s2LabUsed, env, s1Code] ->
+                  case compile (lab, env, s2) of
+                    [labUsed, env, s2Code] -> [labUsed, env, s1Code <+> label (s2Lab, s2LabUsed) <+> s2Code]
+                  esac
+             esac
+        esac
+    | If (e, s1, s2) -> let [jmpLab, s2Lab, env] = env.genLabels(2) in
+                          let [jmpLabUsed, env, eCode] = compile (jmpLab, env, e) in
+                            let [_, env, s1Code] = compile (lab, env, s1) in
+                              let [_, env, s2Code] = compile (lab, env, s2) in
+                                [
+                                  true, env, 
+                                  eCode <+> label (jmpLab, jmpLabUsed) <+ CJMP ("z", s2Lab) <+> s1Code <+ JMP (lab) <+ LABEL (s2Lab) <+> s2Code
+                                ]
+    | While (e, body) -> let [eLab, bodyLab, env] = env.genLabels(2) in
+                          let [_, env, bodyCode] = compile (eLab, env, body) in
+                            let [_, env, eCode] = compile (lab, env, e) in
+                              [
+                                false, env, 
+                                singletonBuffer (JMP (eLab)) <+ LABEL (bodyLab) <+> bodyCode <+ LABEL (eLab) <+> eCode <+ CJMP ("nz", bodyLab)
+                              ]
+    | DoWhile (body, e) -> let [eLab, bodyLab, env] = env.genLabels(2) in
+                            let [_, env, bodyCode] = compile (eLab, env, body) in
+                              let [_, env, eCode] = compile (lab, env, e) in
+                                [false, env, singletonBuffer (LABEL (bodyLab)) <+> bodyCode <+ LABEL (eLab) <+> eCode <+ CJMP ("nz", bodyLab)]
+    | Call (x, exprs) -> let [callLab, env] = env.genLabel in
+                          let [labUsed, env, code] = compileMany (callLab, env, exprs) in
+                            let Fun (fLab, nArgs) = env.lookupFun(x) in
+                              [false, env, code <+> label (callLab, labUsed) <+ if fLab[0] == '$' then BUILTIN (x, nArgs) else CALL (fLab, nArgs) fi]
+    | Scope (defs, e) -> let env = env.beginScope in
+                          let env = foldl (fun (env, def) {
+                                              case def of
+                                                Var (names) -> env.addVars(names)
+                                                | Fun (name, args, _) -> let [fLab, env] = env.genFunLabel(name) in 
+                                                                          env.addFun(name, fLab, args.size)
+                                              esac
+                                          }, env, defs) in
+                            let env = foldl (fun (env, def) {
+                                                case def of
+                                                  Fun (name, args, body) -> let Fun (fLab, _) = env.lookupFun(name) in 
+                                                                              env.rememberFun(fLab, args, body)
+                                                  | _ -> env
+                                                esac
+                                            }, env, defs) in 
+                              let globalDecls = if env.isGlobal then foldl (fun (code, def) {
+                                                                              case def of
+                                                                                Var (names) -> code <+> listBuffer(map(fun (name) {GLOBAL (name)}, names))
+                                                                              | _ -> code
+                                                                              esac
+                                                                            }, emptyBuffer (), defs) else emptyBuffer () fi in
+                                let [labUsed, env, eCode] = compile (lab, env, e) in [labUsed, env.endScope, globalDecls <+> eCode]
+    | String (x) -> [false, env, singletonBuffer (STRING (x))]
+    | Array (exprs) -> let [aLab, env] = env.genLabel in
+                          let [labUsed, env, code] = compileMany (aLab, env, exprs) in
+                            [false, env, code <+> label (aLab, labUsed) <+ ARRAY (exprs.size)]
+    | Elem (e, eInd) -> let [iLab, elemLab, env] = env.genLabels(2) in
+                          let [iLabUsed, env, eCode] = compile (iLab, env, e) in 
+                            let [elemLabUsed, env, iCode] = compile (elemLab, env, eInd) in 
+                              [false, env, eCode <+> label (iLab, iLabUsed) <+> iCode <+> label (elemLab, elemLabUsed) <+ ELEM]
+    | ElemRef (e, eInd) -> let [iLab, env] = env.genLabel in
+                            let [iLabUsed, env, eCode] = compile (iLab, env, e) in 
+                              let [labUsed, env, iCode] = compile (lab, env, eInd) in 
+                                [labUsed, env, eCode <+> label (iLab, iLabUsed) <+> iCode]
+    | Sexp (x, exprs) -> let [sLab, env] = env.genLabel in
+                          let [labUsed, env, code] = compileMany (sLab, env, exprs) in
+                            [false, env, code <+> label (sLab, labUsed) <+ SEXP (x, exprs.size)]
+    esac
+  }
+
+  fun compileFunctions (env, main) {
+    fun iterate (env, funList) {
+      case funList of
+        {}     -> case getFuns (env) of
+                    [{}, env] -> emptyBuffer ()
+                  | [fs, env] -> iterate (env, fs)
+                  esac
+      | Fun (f, args, body, state) : fs ->
+          case genLabel (addArgs (beginFun (env, state), args)) of
+            [endLab, env] ->
+               case compile (endLab, env, body) of
+                 [endUsed, env, code] -> 
+                    singletonBuffer (LABEL (f)) <+
+                    BEGIN (f, args.size, getLocals (env)) <+>
+                    code <+>
+                    label (endLab, endUsed) <+
+                    END <+>
+                    iterate (env, fs)
+               esac
+          esac          
+      esac
+    }
+    
+    main <+> iterate (env, {})
+  }
+    
   case initCompEnv ().beginScope.addFun ("read"  , "$read"  , 0)
                                 .addFun ("write" , "$write" , 1)
                                 .addFun ("length", "$length", 1).genLabel of
