@@ -44,7 +44,8 @@ void* Bsexp (long n, ...) {
   r->data.tag = SEXP_TAG | (n << 3);
   
   va_start(args, n);
-  
+
+  // WARN: а зачем? как-то супер не консистентно получается
   for (i = 0; i<=n; i++) {
     ai = va_arg(args, long);
     if (i == n) r->tag = (void*)ai;

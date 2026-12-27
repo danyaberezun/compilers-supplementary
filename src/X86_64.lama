@@ -581,17 +581,6 @@ fun lea (from, to) {
   fi
 }
 
--- Gets push/pops for live registers (as buffers in
--- a proper order)
-fun moveMany(env, n) {
-    if n == 0
-        then [env, emptyBuffer()]
-        else 
-        let [arg, env] = env.pop in
-        let [env, code] = moveMany(env, n- 1) in 
-            [env, move(arg, env.loc(Arg (n - 1))) <+> code]
-        fi
-}
 
 -- Gets push/pops for live registers (as buffers in
 -- a proper order)
@@ -604,14 +593,45 @@ fun savecode (env, nA) {
   )
 }
 
+
 -- Generates a static call
 -- Don't forget to handle buitins (Barray/Bsexp), and
 -- to clear rax before calling to variable arg funcations
+-- NOTE: Bsexp -- это просто ужас какой-то. Крч, считаем, что nA -- не число, которое от меня хочет рантайм, а число реальных аргументов из сим стека.
 fun call (env, fLabel, nA) {
-  let [pushs, pops] = env.savecode(nA) in
-  let [env, code] = env.moveMany(nA) in
-  let [pos, env] = env.allocate in
-    [env, pushs <+> code <+ Call (fLabel) <+ Binop ("+", L (max (0, nA - nRegArgs) * wordSize), rsp) <+> pops <+> move (rax, pos)]
+    fun popN(env, n) {
+        fun inner(env, n) {
+            if n == 0 then [env, {}]
+            else let [env, others] = env.inner(n-1) in
+            let [p, env] = env.pop in
+                [env, p : others]
+            fi
+        }
+        env.inner(n)
+    }
+    fun store (env, fLabel, args, n) {
+        fun inner(fLabel, n) {
+            let pos = env.loc(Arg (0)) in
+            case fLabel of
+              "Barray"  -> [move(L (n), pos), 1]
+            | "Bsexp"   -> [move(L (n - 1), pos), 1]
+            | _         -> [emptyBuffer(), 0]
+            esac
+        }
+        let [code, jdx] = inner(fLabel, n) in
+        let regCnt = min(n + jdx, nRegArgs) in
+        for var idx; idx := jdx, idx < regCnt, idx := idx + 1 do {
+            let pos = env.loc (Arg (idx)) in
+            code := code <+ Pop (pos)
+        } od;
+        [code, Binop ("+", L (max (0, n + jdx - regCnt) * wordSize), rsp)]
+    }
+    let [pushs, pops] = env.savecode(nA) in
+    let [env, args] = env.popN(nA) in
+    let pushAll = foldr(fun (code, arg) { code <+ Push (arg) }, emptyBuffer(), args) in
+    let [moveArgs, align] = env.store(fLabel, args, nA) in 
+    let [retPos, env] = env.allocate in 
+    [env, pushs <+> pushAll <+> moveArgs <+ Binop ("^", rax, rax) <+ Call (fLabel) <+ align <+> pops <+> move(rax, retPos)]
 }
 
 
@@ -661,12 +681,20 @@ fun compile (env, code) {
       | END             -> let [env, end] = env.epilogue in [env, code <+> end]
       | CALL (f, n)     -> let [env, call] = env.call(f, n) in [env, code <+> call]
       | GLOBAL (n)      -> [env.addGlobal(n), code]
-      | ARRAY (n)       -> todo("ARRAY")
-      | SEXP  (t,n)     -> todo("SEXP")
-      | STRING (s)      -> todo("STRING") 
-      | STA             -> todo("STA")
-      | ELEM            -> todo("ELEM") 
-      | BUILTIN (f,n)   -> todo("BUITIN")
+      | ARRAY (n)       -> let [env, call] = env.call("Barray", n) in [env, code <+> call]
+      | SEXP  (tag,n)     -> 
+        let [sym, env] = env.addTag(tag) in 
+        let [pos, env] = env.allocate in
+        let [env, call] = env.call("Bsexp", n + 1) in
+            [env, code <+> lea(M (sym), pos) <+> call]
+      | STRING (s)      -> 
+        let [env, name] = env.addString(s) in 
+        let [pos, env] = env.allocate in
+        let [env, call] = env.call("Bstring", 1) in
+            [env, code <+> lea(M (name), pos) <+> call]
+      | STA             -> let [env, call] = env.call("Bsta", 3) in [env, code <+> call]
+      | ELEM            -> let [env, call] = env.call("Belem", 2) in [env, code <+> call]
+      | BUILTIN (f,n)   -> let [env, call] = env.call(sprintf("L%s", f), n) in [env, code <+> call]
       | _ -> failure ("codegeneration for instruction %s is not yet implemented\n", i.string)
       esac
     }, [env, emptyBuffer ()], code)
