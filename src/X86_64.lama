@@ -484,7 +484,50 @@ fun savecode (env, nA) {
 -- 4. discard those parameters that were passed through stack from the stack;
 -- 5. restore saved live registers.         
 fun call (env, fLabel, nA) {
-  failure ("calls not implemented")
+
+  fun popArgs (env, n) {
+    if n == 0
+    then [env, {}]
+    else let [x, env] = env.pop in 
+         let [env, args] = env.popArgs (n - 1) in 
+         [env, x : args]
+    fi
+  }
+
+  fun regMoves (args, idx) {
+    case args of
+        {} -> emptyBuffer ()
+      | x : xs -> let rest = regMoves (xs, idx - 1) in
+                  if idx < nRegArgs then rest <+> move (x, R (idx)) else rest fi
+    esac
+  }
+
+  fun stackMoves (args, idx) {
+    case args of
+        {} -> emptyBuffer ()
+      | x : xs -> if idx >= nRegArgs
+                  then singletonBuffer (Push (x)) <+> stackMoves (xs, idx - 1)
+                  else emptyBuffer ()
+                  fi
+    esac
+  }
+
+  let [pushes, pops] = env.savecode (nA) in
+  let [env, args] = env.popArgs (nA) in
+  let discard = if nA > nRegArgs
+                then singletonBuffer (Binop ("+", L ((nA - nRegArgs) * wordSize), rsp))
+                else emptyBuffer ()
+                fi in
+  let callCode =
+        pushes
+    <+> regMoves (args, nA - 1)
+    <+> stackMoves (args, nA - 1)
+    <+  Call (fLabel)
+    <+> discard
+    <+> pops
+  in
+  let [s, env] = env.allocate in
+  [env, callCode <+> move (rax, s)]
 }
 
 -- Gets a suffix for Set instruction from
@@ -518,24 +561,29 @@ fun compile (env, code) {
       let [b, a, env] = env.pop2 in [env.push (a), code <+> binop (instr, a, b)]
     }
 
-    fun div (env) {
+    fun divmod (env, isMod) {
       let [divider, dividend, env] = env.pop2 in
-      let [s, env] = env.allocate in [env, code
-            <+> move (dividend, rax)
-            <+  Cltd
-            <+  IDiv (divider)
-            <+> move (rax, s)
-          ]
-    }
+      let rdxFree = env.freeReg (rdx) in
+      let dividerInRdx = case divider of
+                            R (i) -> i == 2
+                          | _     -> false
+                          esac in
 
-    fun mod (env) {
-      let [divider, dividend, env] = env.pop2 in
-      let [s, env] = env.allocate in [env, code
-            <+> move (dividend, rax)
-            <+  Cltd
-            <+  IDiv (divider)
-            <+> move (rdx, s)
-          ]
+      let [s, env] = env.allocate in
+      let result = if isMod then rdx else rax fi in
+      let idivOpnd = if dividerInRdx then I (0, rsp) else divider fi in
+      let body = move (dividend, rax)
+             <+  Cltd
+             <+  IDiv (idivOpnd)
+             <+> move (result, s)
+      in
+      if dividerInRdx
+      then [env, code <+> singletonBuffer (Push (rdx)) <+> body <+ Pop (rdx)]
+      else if rdxFree
+           then [env, code <+> body]
+           else [env, code <+> singletonBuffer (Push (rdx)) <+> body <+ Pop (rdx)]
+           fi
+      fi
     }
 
     fun compareTwo (op, a, b) {
@@ -558,21 +606,31 @@ fun compile (env, code) {
     }
 
     case i of
-      READ ->
-        let [env, callCode] = call (env, "Lread", 0) in
+      READ -> let [env, callCode] = call (env, "Lread", 0) in
+              [env, code <+> callCode]
+
+    | WRITE -> let [env, callCode] = call (env, "Lwrite", 1) in
+               let [_, env] = env.pop in
+               [env, code <+> callCode]
+
+    | GLOBAL (x) -> [env.addGlobal (x), code]
+
+    | BEGIN (fLabel, nArgs, nLocals) -> let env = env.enterFunction (fLabel, nArgs, nLocals) in
+                                        [env, code <+> prologue (fLabel)]
+
+    | END -> let env = if env.stackDepth == 0 && env.currentFunction != "main"
+                       then env.push (rax)
+                       else env
+                       fi in
+             let [env, endCode] = epilogue (env) in
+             [env, code <+> endCode]
+
+    | CALL (f, n) ->
+        let [env, callCode] = call (env, f, n) in
         [env, code <+> callCode]
-    | WRITE ->
-        let [env, callCode] = call (env, "Lwrite", 1) in
-        [env, code <+> callCode]
-    (* Assignment
-       -- Some guidelines for generating functions:
-       --
-       -- 1. generate proper prologue for BEGIN instruction (use "prologue" helper); use
-       --    env.enterFunction to create a proper environment;
-       -- 2. generate epilogue for END instruction.
-    *)
+
     | LD (name)   -> let [s, env] = env.allocate in [env, code <+> move (env.loc (name), s)]
-    | ST (name)   -> let env = env.addGlobal (name) in [env, code <+> move (env.peek, env.loc (name))]
+    | ST (name)   -> [env, code <+> move (env.peek, env.loc (name))]
     | CONST (n)   -> let [s, env] = env.allocate in [env, code <+ Mov (L (n), s)]
     | BINOP (op)  -> case op of
                        "+"  -> binMath ("+")
@@ -581,8 +639,8 @@ fun compile (env, code) {
                      | "!!" -> logical ("!!")
                      | "&&" -> logical ("&&")
                      | "^"  -> binMath ("^")
-                     | "/"  -> let [env, code] = div (env) in [env, code]
-                     | "%"  -> let [env, code] = mod (env) in [env, code]
+                     | "/"  -> divmod (env, false)
+                     | "%"  -> divmod (env, true)
                      | "==" -> compare ("==")
                      | "!=" -> compare ("!=")
                      | "<=" -> compare ("<=")
@@ -612,7 +670,7 @@ fun compile (env, code) {
                       let [s, env] = env.allocate in
                       [env, code <+> move (top, s)]
 
-    | LDA (i)      -> let [s, env] = env.addGlobal (i).allocate in
+    | LDA (i)      -> let [s, env] = env.allocate in
                       [env, code <+> lea (env.loc (i), s)]
     esac
   }, [env, emptyBuffer ()], code)
