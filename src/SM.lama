@@ -81,12 +81,12 @@ fun fromLabel (env, lab) {
 -- returns a final output
 fun eval (env, w, insns) {
   -- Global state maps names of global variables to values
-  var globalState = ref (fun (x) {error (sprintf ("name ""%s"" is undefined", x), getLoc (x))});
+  var globalState = ref (emptyMap (compare));
   
   -- Make a fresh local state: a pair of arrays for arguments and local variables;
   -- takes the numbers of arguments and local variables respectively
   fun makeState (a, l) {
-    [initArray (a, fun (_) {0}), initArray (l, fun (_) {0})]
+    [makeArray (a), initArray (l, fun (_) {0})]
   }
 
   -- Lookups a location in local/global states
@@ -94,7 +94,10 @@ fun eval (env, w, insns) {
     case loc of
       Arg (i) -> args[i]
     | Loc (i) -> locs[i]
-    | Glb (x) -> deref (globalState) (x)
+    | Glb (x) -> case findMap (deref (globalState), x) of
+                   Some (v) -> v
+                 | None -> error (sprintf ("name ""%s"" is undefined", x), getLoc (x))
+                 esac
     esac 
   }
 
@@ -103,9 +106,12 @@ fun eval (env, w, insns) {
     case loc of
       Arg (i) -> args[i] := vl
     | Loc (i) -> locs[i] := vl
-    | Glb (x) -> var g = deref (globalState);
-                 globalState ::= fun (y) {if compare (x, y) == 0 then vl else g (y) fi}
+    | Glb (x) -> globalState ::= addMap (deref (globalState), x, vl)
     esac
+  }
+
+  fun elements (value) {
+    case value of Sexp (_, fields) -> fields | _ -> value esac
   }
 
   -- Takes n positions from the list, retursn a pair: the remaining list and the taken
@@ -121,9 +127,85 @@ fun eval (env, w, insns) {
     inner (n, {}, list)
   }
 
+  fun fill (st, values, n) {
+    if n == 0 then st
+    else
+      let value : st = st in
+      values[n-1] := value;
+      fill (st, values, n-1)
+    fi
+  }
+
+  fun takeArray (st, n) {
+    let values = makeArray (n) in
+    [fill (st, values, n), values]
+  }
+
   -- Core interpreter: takes a configuration and a program, returns a configuration
   fun eval (c@[st, cst, s, w], insns) {
-    failure ("SM interpreter is not implemented\n")
+    case insns of
+      CONST (value) : rest -> eval ([value : st, cst, s, w], rest)
+    | BINOP (op) : rest ->
+        let right : left : st = st in
+        eval ([evalOp (op, left, right) : st, cst, s, w], rest)
+    | LD (loc) : rest -> eval ([lookup (s, loc) : st, cst, s, w], rest)
+    | LDA (loc) : rest -> eval ([loc : st, cst, s, w], rest)
+    | ST (loc) : rest ->
+        assign (s, loc, st.hd);
+        eval (c, rest)
+    | STI : rest ->
+        let value : loc : st = st in
+        assign (s, loc, value);
+        eval ([value : st, cst, s, w], rest)
+    | DUP : rest -> eval ([st.hd : st, cst, s, w], rest)
+    | DROP : rest -> eval ([st.tl, cst, s, w], rest)
+    | LABEL (_) : rest -> eval (c, rest)
+    | JMP (lab) : _ -> eval (c, fromLabel (env, lab))
+    | CJMP (cond, lab) : rest ->
+        let value : st = st in
+        let jump = case cond of "z" -> value == 0 | "nz" -> value != 0 esac in
+        eval ([st, cst, s, w], if jump then fromLabel (env, lab) else rest fi)
+    | GLOBAL (name) : rest ->
+        assign (s, Glb (name), 0);
+        eval (c, rest)
+    | CALL (name, n) : rest ->
+        if name[0] == '$'
+        then evalBuiltinCall (c, substring (name, 1, name.length-1), n, rest)
+        else eval ([st, [s, rest] : cst, s, w], fromLabel (env, name))
+        fi
+    | BEGIN (_, n, locals) : rest ->
+        let frame@[args, _] = makeState (n, locals) in
+        eval ([fill (st, args, n), cst, frame, w], rest)
+    | END : _ ->
+        case cst of
+          {} -> c
+        | [frame, rest] : cst -> eval ([st, cst, frame, w], rest)
+        esac
+    | STRING (value) : rest -> eval ([clone (value) : st, cst, s, w], rest)
+    | ARRAY (n) : rest ->
+        let [st, values] = takeArray (st, n) in
+        eval ([values : st, cst, s, w], rest)
+    | SEXP (tag, n) : rest ->
+        let [st, values] = takeArray (st, n) in
+        eval ([Sexp (tag, values) : st, cst, s, w], rest)
+    | ELEM : rest ->
+        let index : base : st = st in
+        let data = elements (base) in
+        eval ([data[index] : st, cst, s, w], rest)
+    | STA : rest ->
+        let value : index : base : st = st in
+        let data = elements (base) in
+        data[index] := value;
+        eval ([value : st, cst, s, w], rest)
+    | BUILTIN (name, n) : rest -> evalBuiltinCall (c, name, n, rest)
+    | {} -> c
+    esac
+  }
+
+  fun evalBuiltinCall ([st, cst, s, w], name, n, rest) {
+    let [st, values] = take (st, n) in
+    let [value, w] = evalBuiltin (name, values, w) in
+    eval ([value : st, cst, s, w], rest)
   }
   
   eval ([{}, {}, makeState (0, 0), w], insns) [3].getOutput
@@ -210,6 +292,10 @@ fun makeCompEnv (nLabels, scopeDepth, state, nLocals, nArgs, functions) {
     nLocals
   }
 
+  fun reserveLocal () {
+    [Loc (nLocals), makeCompEnv (nLabels, scopeDepth, state, nLocals+1, nArgs, functions)]
+  }
+
   -- Generates an intrinsic function name
   fun genFunLabel (name) {
      if isGlobal ()
@@ -236,7 +322,8 @@ fun makeCompEnv (nLabels, scopeDepth, state, nLocals, nArgs, functions) {
    getLocals,
    genFunLabel,
    addFun,
-   isGlobal
+   isGlobal,
+   reserveLocal
   ]
 }
 
@@ -300,6 +387,10 @@ fun addFun (env, name, fLabel, nargs) {
 
 fun isGlobal (env) {
   env [13] ()
+}
+
+fun reserveLocal (env) {
+  env [14] ()
 }
 
 -- Helper function: generates n labels
@@ -378,13 +469,139 @@ public fun compileSM (stmt) {
     esac
   }
 
+  fun compileBefore (env, exprs) {
+    case exprs of
+      {} -> [env, emptyBuffer ()]
+    | _ ->
+        let [lab, env] = genLabel (env) in
+        let [used, env, code] = compileMany (lab, env, exprs) in
+        [env, code <+> label (lab, used)]
+    esac
+  }
+
+  fun emit (env, exprs, insn) {
+    let [env, code] = compileBefore (env, exprs) in
+    [false, env, code <+ insn]
+  }
+
+  fun compileScope (lab, env, defs, body, mixed) {
+    let [env, code] = foldl (fun ([env, code], def) {
+      case def of
+        Var (names) ->
+          let env = addVars (env, names) in
+          [env, foldl (fun (code, name) {
+            if isGlobal (env)
+            then code <+ GLOBAL (name)
+            else code <+ CONST (0) <+ ST (lookupVar (env, name)) <+ DROP
+            fi
+          }, code, names)]
+      | Fun (name, args, _) ->
+          let [f, env] = genFunLabel (env, name) in
+          [addFun (env, name, if isGlobal (env) then f else "." ++ f fi, args.size), code]
+      esac
+    }, [beginScope (env), emptyBuffer ()], defs) in
+    let env = foldl (fun (env, def) {
+      case def of
+        Fun (name, args, body) ->
+          let Fun (f, _) = lookupFun (env, name) in
+          rememberFun (env, f, args, body)
+      | Var (_) -> env
+      esac
+    }, env, defs) in
+    let [used, env, bodyCode] = compileExpr (lab, env, body, mixed) in
+    [used, endScope (env), code <+> bodyCode]
+  }
+
+  fun targetKind (target) {
+    case target of
+      Ref (_) -> Variable
+    | ElemRef (_, _) -> Element
+    | Seq (_, target) -> targetKind (target)
+    | Scope (_, target) -> targetKind (target)
+    | If (_, thenBr, elseBr) ->
+        case [targetKind (thenBr), targetKind (elseBr)] of
+          [Variable, Variable] -> Variable
+        | [Element, Element] -> Element
+        | _ -> Mixed
+        esac
+    esac
+  }
+
+  fun compileAssignment (lab, env, target, value) {
+    let kind = targetKind (target) in
+    let mixed = case kind of Mixed -> true | _ -> false esac in
+    let [targetEnd, env] = genLabel (env) in
+    let [used, env, code] = compileExpr (targetEnd, env, target, mixed) in
+    let code = code <+> label (targetEnd, used) in
+    case kind of
+      Variable ->
+        let [env, rhs] = compileBefore (env, {value}) in
+        [false, env, code <+> rhs <+ STI]
+    | Element ->
+        let [env, rhs] = compileBefore (env, {value}) in
+        [false, env, code <+> rhs <+ STA]
+    | Mixed ->
+        let [slot, env] = reserveLocal (env) in
+        let [element, env] = genLabel (env) in
+        let [env, rhs] = compileBefore (env, {value}) in
+        [true, env, code <+ ST (slot) <+ DROP <+> rhs <+ LD (slot) <+ CJMP ("nz", element)
+                  <+ ST (slot) <+ DROP <+ DROP <+ LD (slot) <+ STI <+ JMP (lab)
+                  <+ LABEL (element) <+ STA]
+    esac
+  }
+
   fun compile (lab, env, stmt) {
+    compileExpr (lab, env, stmt, false)
+  }
+
+  fun compileExpr (lab, env, stmt, mixed) {
     case stmt of
-      Skip              -> [false, env, emptyBuffer ()]
-    | Var    (x)        -> [false, env, singletonBuffer (LD (x))]
-    | Ref    (x)        -> [false, env, singletonBuffer (LDA (x))]
-    | Const  (n)        -> [false, env, singletonBuffer (CONST (n))]
-    | _                 -> failure ("compileSM not implemented\n")
+      Skip       -> [false, env, emptyBuffer ()]
+    | Var (x)    -> [false, env, singletonBuffer (LD (lookupVar (env, x)))]
+    | Const (n)  -> [false, env, singletonBuffer (CONST (n))]
+    | String (s) -> [false, env, singletonBuffer (STRING (s))]
+    | Ref (x) ->
+        let code = singletonBuffer (LDA (lookupVar (env, x))) in
+        [false, env, if mixed then code <+ CONST (0) <+ CONST (0) else code fi]
+    | ElemRef (base, index) ->
+        let [env, code] = compileBefore (env, {base, index}) in
+        [false, env, if mixed then code <+ CONST (1) else code fi]
+    | Array (elems) -> emit (env, elems, ARRAY (elems.size))
+    | Sexp (tag, fields) -> emit (env, fields, SEXP (tag, fields.size))
+    | Elem (base, index) -> emit (env, {base, index}, ELEM)
+    | Ignore (e) -> emit (env, {e}, DROP)
+    | Binop (op, left, right) -> emit (env, {left, right}, BINOP (op))
+    | Assn (left, right) -> compileAssignment (lab, env, left, right)
+    | Seq (first, second) ->
+        if mixed then
+          let [env, firstCode] = compileBefore (env, {first}) in
+          let [used, env, secondCode] = compileExpr (lab, env, second, mixed) in
+          [used, env, firstCode <+> secondCode]
+        else compileMany (lab, env, {first, second})
+        fi
+    | If (cond, thenBr, elseBr) ->
+        let [otherwise, env] = genLabel (env) in
+        let [env, condCode] = compileBefore (env, {cond}) in
+        let [_, env, thenCode] = compileExpr (lab, env, thenBr, mixed) in
+        let [_, env, elseCode] = compileExpr (lab, env, elseBr, mixed) in
+        [true, env, condCode <+ CJMP ("z", otherwise) <+> thenCode <+ JMP (lab)
+                            <+ LABEL (otherwise) <+> elseCode]
+    | While (cond, body) ->
+        let [loop, env] = genLabel (env) in
+        let [env, condCode] = compileBefore (env, {cond}) in
+        let [_, env, bodyCode] = compile (loop, env, body) in
+        [true, env, singletonBuffer (LABEL (loop)) <+> condCode <+ CJMP ("z", lab)
+                                                  <+> bodyCode <+ JMP (loop)]
+    | DoWhile (body, cond) ->
+        let [loop, env] = genLabel (env) in
+        let [env, code] = compileBefore (env, {body, cond}) in
+        [false, env, singletonBuffer (LABEL (loop)) <+> code <+ CJMP ("nz", loop)]
+    | Scope (defs, body) -> compileScope (lab, env, defs, body, mixed)
+    | Call (name, args) ->
+        let Fun (f, n) = lookupFun (env, name) in
+        if n != args.size then error (sprintf ("wrong number of arguments for %s", name), getLoc (name)) fi;
+        emit (env, args, CALL (f, n))
+    | Builtin (name, args) -> emit (env, args, BUILTIN (name, args.size))
     esac
   }
 
