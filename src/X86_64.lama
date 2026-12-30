@@ -7,6 +7,91 @@ import Buffer;
 import Fun;
 import Manifest;
 
+-- Boxes an immediate value
+fun makeBox (n) {
+  n * 2 + 1
+}
+
+-- Generates a fixednum representation
+-- conversion
+fun toFixedNum (r) {
+  singletonBuffer (Sal1 (r)) <+ Or1 (r)
+}
+
+fun fromFixedNum(r) {
+    singletonBuffer(Sar1 (r))
+}
+
+-- Gets a suffix for Set instruction from
+-- source language comparison operator
+fun suffix (op) {
+  case op of
+    "<"  -> "l"
+  | "<=" -> "le"
+  | "==" -> "e"
+  | "!=" -> "ne"
+  | ">=" -> "ge"
+  | ">"  -> "g"
+  esac
+}
+
+fun opGroup(op) {
+    case op of 
+      "<"  -> COMPARE
+    | "<=" -> COMPARE
+    | "==" -> COMPARE
+    | "!=" -> COMPARE
+    | ">"  -> COMPARE
+    | ">=" -> COMPARE
+    | "!!" -> LOGIC
+    | "&&" -> LOGIC
+    | "/"  -> DIVISION
+    | "%"  -> DIVISION
+    | _    -> OTHER
+    esac
+}
+
+fun compileCmp(op, lhs, rhs) {
+    singletonBuffer(Mov (lhs, rax))
+    <+ Binop ("cmp", rhs, rax)
+    <+ Set (suffix(op), "%al")
+    <+ Binop ("&&", L (1), rax)
+    <+ Mov (rax, lhs)
+}
+
+
+fun compileOtherOp(op, lhs, rhs) {
+    singletonBuffer(Mov (lhs, rax))
+    <+ Binop (op, rhs, rax)
+    <+ Mov (rax, lhs)
+}
+
+fun compileDivision(env, op, lhs, rhs) {
+    env.withRDX(
+        singletonBuffer(Mov (lhs, rax))
+        <+ Mov (rhs, rbx) 
+        <+ Cltd
+        <+ IDiv (rbx)
+        <+ Mov (case op of "%" -> rdx | _ -> rax esac, lhs)
+    )
+}
+
+fun compileLogic(op, lhs, rhs) {
+    compileCmp("!=", lhs, L (0))
+    <+> compileCmp("!=", rhs, L (0))
+    <+> compileOtherOp(op, lhs, rhs)
+}
+
+fun compileBinop(env, op, lhs, rhs) {
+    case opGroup(op) of
+      COMPARE  -> compileCmp(op, lhs, rhs)
+    | OTHER    -> compileOtherOp(op, lhs, rhs)
+    | DIVISION -> compileDivision(env, op, lhs, rhs)
+    | LOGIC    -> compileLogic(op, lhs, rhs)
+    | _        -> failure ("compileBinop fail")
+    esac
+}
+
 fun min (x, y) {
   if x > y then y else x fi
 }
@@ -521,7 +606,9 @@ fun lea (from, to) {
   fi
 }
 
--- Gets push/pops for live registers
+
+-- Gets push/pops for live registers (as buffers in
+-- a proper order)
 fun savecode (env, nA) {
   foldr (fun ([pushs, pops], r) {
            [singletonBuffer (Push (r)) <+> pushs, pops <+ Pop (r)]
@@ -531,36 +618,47 @@ fun savecode (env, nA) {
   )
 }
 
+
 -- Generates a static call
 -- Don't forget to handle buitins (Barray/Bsexp), and
--- to clear rax before calling to variable arg funcatio
+-- to clear rax before calling to variable arg funcations
+-- NOTE: Bsexp -- это просто ужас какой-то. Крч, считаем, что nA -- не число, которое от меня хочет рантайм, а число реальных аргументов из сим стека.
 fun call (env, fLabel, nA) {
-  emptyBuffer ()
+    fun popN(env, n) {
+        fun inner(env, n) {
+            if n == 0 then [env, {}]
+            else let [env, others] = env.inner(n-1) in
+            let [p, env] = env.pop in
+                [env, p : others]
+            fi
+        }
+        env.inner(n)
+    }
+    fun store (env, fLabel, args, n) {
+        fun inner(fLabel, n) {
+            let pos = env.loc(Arg (0)) in
+            case fLabel of
+              "Barray"  -> [move(L (makeBox(n)), pos), 1]
+            | "Bsexp"   -> [move(L (makeBox(n-1)), pos), 1]
+            | _         -> [emptyBuffer(), 0]
+            esac
+        }
+        let [code, jdx] = inner(fLabel, n) in
+        let regCnt = min(n + jdx, nRegArgs) in
+        for var idx; idx := jdx, idx < regCnt, idx := idx + 1 do {
+            let pos = env.loc (Arg (idx)) in
+            code := code <+ Pop (pos)
+        } od;
+        [code, Binop ("+", L (max (0, n + jdx - regCnt) * wordSize), rsp)]
+    }
+    let [pushs, pops] = env.savecode(nA) in
+    let [env, args] = env.popN(nA) in
+    let pushAll = foldr(fun (code, arg) { code <+ Push (arg) }, emptyBuffer(), args) in
+    let [moveArgs, align] = env.store(fLabel, args, nA) in 
+    let [retPos, env] = env.allocate in 
+    [env, pushs <+> pushAll <+> moveArgs <+ Binop ("^", rax, rax) <+ Call (fLabel) <+ align <+> pops <+> move(rax, retPos)]
 }
 
--- Gets a suffix for Set instruction from
--- source language comparison operator
-fun suffix (op) {
-  case op of
-    "<"  -> "l"
-  | "<=" -> "le"
-  | "==" -> "e"
-  | "!=" -> "ne"
-  | ">=" -> "ge"
-  | ">"  -> "g"
-  esac
-}
-
--- Boxes an immediate value
-fun makeBox (n) {
-  n * 2 + 1
-}
-
--- Generates a fixednum representation
--- conversion
-fun toFixedNum (r) {
-  singletonBuffer (Sal1 (r)) <+ Or1 (r)
-}
 
 -- Compiles stack machine code into a list of x86 instructions. Takes an environment
 -- and stack machine code, returns an updated environment and x86 code.
@@ -572,33 +670,42 @@ fun compile (env, code) {
       -- printf ("compiling %s\n", showSMInsn (i));
       
       case i of      
-        READ ->
-          let [env, callCode] = call (env, "Lread", 0) in
-	  [env, code <+> callCode]
-      | WRITE ->
-          let [env, callCode] = call (env, "Lwrite", 1) in
-	  [env, code <+> callCode]
-	  
-      (* Assignment
-        1
-         -- Some guidelines for generating function calls:
-         --
-         -- 1. generate instructions to save live registers on the X86 stack (use
-         --    env.liveRegisters (number of arguments);
-         -- 2. generate instructions to move actual parameters from the symbolic
-         --    stack to the hardware one;
-         -- 3. generate the call itself;
-         -- 4. discard the actual parameters from the stack;
-         -- 5. restore saved live registers.
-         --
-         -- Some guidelines for generating functions:
-         --
-         -- 1. generate proper prologue for BEGIN instruction (use "prologue" helper); use
-         --    env.enterFunction to create a proper environment;
-         -- 2. generate epilogue for END instruction.
-      *)         
-      | _ -> failure ("codegeneration for instruction %s is not yet implemented\n", i.string)      
-      esac        
+ --     READ -> let [env, callCode] = call (env, "Lread", 0) in [env, code <+> callCode]
+ --   | WRITE -> let [env, callCode] = call (env, "Lwrite", 1) in [env, code <+> callCode]
+        BINOP (op)      -> let [rhs, lhs, env] = env.pop2 in [env.push(lhs), code <+> fromFixedNum(lhs) <+> fromFixedNum(rhs) <+> compileBinop(env, op, lhs, rhs) <+> toFixedNum(lhs)]
+      | LD (name)       -> let [pos, env] = env.allocate in [env, code <+> move (env.loc(name), pos)]
+      | LDA (name)      -> let [pos, env] = env.allocate in [env, code <+ Lea (env.loc(name), pos)]
+--    | ST (name)       -> [env, code <+> move (env.peek, env.loc(name))]
+--    | STI             -> let [from, to, env] = env.pop2 in [env.push(from), code <+> move (from, I (0, to))]
+      | CONST (n)       -> let [pos, env] = env.allocate in [env, code <+> move (L (makeBox(n)), pos)]
+      | LABEL (l)       -> [if env.isBarrier then env.retrieveStack(l) else env.setStack(l) fi, code <+ Label (l)]
+      | JMP   (l)       -> [env.setStack(l).setBarrier, code <+ Jmp (l)]
+      | CJMP (op, l)    -> let [x, env] = env.pop in [env.setStack(l), code <+ Mov (x, rax) <+> fromFixedNum(rax) <+ Binop ("cmp", L (0), rax) <+ CJmp (op, l)]
+      | DROP            -> let [_, env] = env.pop in [env, code]
+      | BEGIN (f, a, l) -> [env.enterFunction(f, a, l), code <+> prologue(f)]
+      | END             -> let [env, end] = env.epilogue in [env, code <+> end]
+      | CALL (f, n)     -> let [env, call] = env.call(f, n) in [env, code <+> call]
+      | GLOBAL (n)      -> [env.addGlobal(n), code]
+      | ARRAY (n)       -> let [env, call] = env.call("Barray", n) in [env, code <+> call]
+      | SEXP  (tag,n)     -> 
+        let [sym, env] = env.addTag(tag) in 
+        let [pos, env] = env.allocate in
+        let [env, call] = env.call("Bsexp", n + 1) in
+            [env, code <+> lea(M (sym), pos) <+> call]
+      | STRING (s)      -> 
+        let [env, name] = env.addString(s) in 
+        let [pos, env] = env.allocate in
+        let [env, call] = env.call("Bstring", 1) in
+            [env, code <+> lea(M (name), pos) <+> call]
+      | STA             -> let [env, call] = env.call("Bsta", 3) in [env, code <+> call]
+      | ELEM            -> let [env, call] = env.call("Belem", 2) in [env, code <+> call]
+      | BUILTIN (f,n)   -> let [env, call] = env.call(sprintf("L%s", f), n) in [env, code <+> call]
+      | DUP             -> 
+        let x = env.peek in 
+        let [pos, env] = env.allocate in
+            [env, code <+> move(x, pos)]
+      | _ -> failure ("codegeneration for instruction %s is not yet implemented\n", i.string)
+      esac
     }, [env, emptyBuffer ()], code)
 }
 

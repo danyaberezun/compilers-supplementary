@@ -74,7 +74,7 @@ fun expandScope (defs, expr) {
     foldr (fun ([defs, expr], def) {     
              case def of
                 [ident, None]         -> [ident : defs, expr]
-             |  [ident, Some (value)] -> [ident : defs, Seq (Ignore (Assign (Ref (ident), value)), expr)]
+             |  [ident, Some (value)] -> [ident : defs, Seq (Ignore (Assn (Ref (ident), value)), expr)]
              esac
            },
            [{}, expr],
@@ -83,7 +83,7 @@ fun expandScope (defs, expr) {
 
   fun expandValDefs (defs, expr) {
     foldr (fun ([defs, expr], [ident, value]) {     
-             [ident : defs, Seq (Ignore (Assign (Ref (ident), value)), expr)]
+             [ident : defs, Seq (Ignore (Assn (Ref (ident), value)), expr)]
            },
            [{}, expr],
            defs)
@@ -116,7 +116,20 @@ fun distributeScope (expr, exprConstructor) {
   | _                   -> exprConstructor (expr)
   esac
 }
- 
+
+fun rounded (smth) {
+    inbr(s("("), smth, s(")"))
+}
+
+var ifRest = memo $ eta syntax ( 
+    loc=pos empty { fun (a) { assertVoid (a, Skip, loc) } } |
+    loc=pos kElse e=scopeExpr { fun (a) { e (a) } } |
+    loc=pos kElif cond=exp kThen first=scopeExpr rest=ifRest { fun (a) { If (cond (Val), first (a), rest (a)) } }
+);
+
+
+-- NOTE: Actually, it's not my fault. Check: [https://github.com/PLTools/Lama/pull/46] 'gc' section.
+
 var primary    = memo $ eta syntax (
                                       -- array constant
                                       loc=pos x=inbr[s("["), list0(syntax (e=exp {e(Val)})), s("]")] {fun (a) {assertValue (a, Array (x), loc)}}    |
@@ -131,14 +144,14 @@ var primary    = memo $ eta syntax (
                                       loc=pos x=decimal                                              {fun (a) {assertValue (a, Const (stringInt (x)), loc)}}     |
 
                                       -- identifier
-                                      x=lident args=inbr[s("("), list0(syntax(e=exp {e(Val)})), s(")")]? {fun (a) {
+                                      loc=pos x=lident args=rounded[list0(syntax(e=exp {e(Val)}))]? {fun (a) {
                                                                                                             case args of
                                                                                                               None -> case a of
                                                                                                                         Ref  -> Ref (x)
                                                                                                                       | Void -> Ignore (Var (x))
                                                                                                                       | _    -> Var (x)
                                                                                                                       esac
-                                                                                                            | Some (args) -> assertValue (a, Call (x, args))
+                                                                                                            | Some (args) -> assertValue (a, Call (x, args), loc)
                                                                                                             esac
                                                                                                          }} |
 
@@ -147,7 +160,22 @@ var primary    = memo $ eta syntax (
                                                                                                                                                       None        -> {}
                                                                                                                                                     | Some (args) -> args
                                                                                                                                                     esac), loc)}} |
-                                      $(failure ("the rest of primary parsing in not implemented\n"))),
+(* Assignment *)
+                                      loc=pos kWhile e=exp kDo body=scopeExpr kOd { fun (a) { assertVoid (a, While (e (Val), body (Void)), loc) } } |
+                                      loc=pos kDo body=scopeExpr kWhile e=exp kOd { fun (a) { assertVoid (a, distributeScope (body (Void), fun (nested) { DoWhile (nested, e (Val) )}), loc) } } |
+                                      loc=pos kFor init=scopeExpr s[","] xs=list[exp] kDo body=scopeExpr kOd {
+                                        let { cond, step } = xs in
+                                            fun (a) { 
+                                                assertVoid (a, distributeScope(init (Void), fun (nested) { 
+                                                                                                Seq (nested, While (cond (Val), Seq (body (Void), step(Void)))) 
+                                                                                            }), loc) 
+                                            } 
+                                      } |
+                                      loc=pos kSkip { fun (a) { assertVoid (a, Skip, loc) } } |
+                                      loc=pos kIf cond=exp kThen first=scopeExpr rest=ifRest kFi { fun (a) { If (cond (Val), first (a), rest (a)) } } |
+                                      rounded[scopeExpr]
+                                    ),
+(* End *)
       basic      = memo $ eta (expr ({[Right, {[s (":="),
                                                 fun (l, loc, r) {
                                                   fun (a) {assertValue (a, Assn (l (Ref), r (Val)), loc)}
@@ -171,16 +199,24 @@ var primary    = memo $ eta syntax (
                                                                                }, e, ps) (a)
                                                               }}
                                      ),
-      scopeExpr  = memo $ eta syntax (ds=definition* e=exp? {fun (a) {fun (e) {
-                                                                        case ds of
-                                                                          {} -> e
-                                                                        | _  -> expandScope (ds, e) 
-                                                                        esac
-                                                                      } (case e of 
-                                                                           Some (e) -> e (a)
-                                                                         | _        -> Skip
-                                                                         esac)
-                                                                      }}),
+
+    
+    -- NOTE: empty scope expr could be accepted
+  scopeExpr = memo $ eta syntax (
+    ds=definition* e=exp {
+      fun (a) {
+        case ds of
+          {} -> e (a)
+        | _  -> expandScope (ds, e (a))
+        esac
+      }
+    }
+  | loc=pos ds=definition+ {
+      fun (a) {
+        expandScope (ds, assertVoid (a, Skip, loc))
+      }
+    }
+  ),
       definition = memo $ eta syntax (kVar ds=list[syntax (lident (s["="] e=basic {e (Val)})?)] s[";"] {Var (ds)} |
                                       kVal ds=list[syntax (lident (s["="] e=basic {e (Val)}))]  s[";"] {Val (ds)} |
                                       kFun name=lident
