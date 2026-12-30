@@ -19,6 +19,6 @@ expr_tests:
 	make -C deep-expressions
 
 clean:
-	$(RM) *.s *.i *~ $(LOGS) $(TESTS) *.run *.sm
+	$(RM) *.s *.i *~ $(LOGS) $(TESTS) *.run *.sm *.ast
 	make -C expressions clean
 	make -C deep-expressions clean
