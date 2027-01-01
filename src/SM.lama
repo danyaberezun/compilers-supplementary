@@ -26,7 +26,7 @@ public fun showSMInsn (i) {
   | JMP   (l)    -> sprintf ("JMP %s", l)
   | CJMP  (c, l) -> sprintf ("CJMP %s, %s", c, l)
   | DUP          -> "DUP"
-  | DROP         -> "DROP"  
+  | DROP         -> "DROP"
   esac
 }
 
@@ -46,7 +46,7 @@ fun initEvalEnv (insns) {
             esac
           }
         }) $ [emptyMap (compare), insns];
-  
+
   [fun (l) {
      case findMap (map, l) of Some (insns) -> insns esac
   }]
@@ -59,8 +59,33 @@ fun fromLabel (env, lab) {
 
 -- Stack machine interpreter. Takes an environment, an SM-configuration and a program,
 -- returns a final configuration
-fun eval (env, c, insns) {
-  failure ("SM eval not implemented\n")
+fun eval (env, c@[s, st, w], insns) {
+  fun shouldJump (flag, z) {
+    case flag of
+      "z"   -> z == 0
+    | "nz"  -> z != 0
+    esac
+  }
+
+  case insns of
+    {} -> c
+  | READ        : insns -> let [z, nw] = readWorld (w) in eval (env, [z:s, st, nw], insns)
+  | WRITE       : insns -> let z:ns = s in eval (env, [ns, st, writeWorld (z, w)], insns)
+  | BINOP (op)  : insns -> let y:x:ns = s in eval (env, [evalOp (op, x, y):ns, st, w], insns)
+  | LD (x)      : insns -> eval (env, [st (x):s, st, w], insns)
+  | LDA (x)     : insns -> eval (env, [x:s, st, w], insns)
+  | ST (x)      : insns -> let z:_ = s in eval (env, [s, st <- [x, z], w], insns)
+  | STI         : insns -> let v:x:ns = s in eval (env, [v:ns, st <- [x, v], w], insns)
+  | CONST (n)   : insns -> eval (env, [n:s, st, w], insns)
+  | LABEL (_)   : insns -> eval (env, c, insns)
+  | JMP (l)     : insns -> eval (env, c, fromLabel (env, l))
+  | CJMP (f, l) : insns -> let z:ns = s in
+                           let insns = if shouldJump (f, z) then fromLabel (env, l)
+                                                            else insns fi
+                           in eval (env, [ns, st, w], insns)
+  | DUP         : insns -> let x:_ = s in eval (env, [x:s, st, w], insns)
+  | DROP        : insns -> let _:ns = s in eval (env, [ns, st, w], insns)
+  esac
 }
 
 -- Runs a stack machine for a given input and a given program, returns an output
@@ -108,21 +133,68 @@ public fun compileSM (stmt) {
     else emptyBuffer ()
     fi
   }
-  
+
+  fun unary (env, stmt, inst) {
+    let [sLab, env] = genLabel (env) in
+    let [sLabUsed, env, eCode] = compile (sLab, env, stmt) in
+    [false, env, eCode <+> label (sLab, sLabUsed) <+ inst]
+  }
+
+  fun binary (env, lhs, rhs, inst) {
+    let [lLab, rLab, env] = genLabels (env, 2) in
+    let [lLabUsed, env, lCode] = compile (lLab, env, lhs) in
+    let [rLabUsed, env, rCode] = compile (rLab, env, rhs) in
+    [false, env, lCode <+> label (lLab, lLabUsed)
+                  <+> rCode <+> label (rLab, rLabUsed)
+                  <+ inst]
+  }
+
   fun compile (lab, env, stmt) {
     case stmt of
-      Skip              -> [false, env, emptyBuffer ()]
-    | Var    (x)        -> [false, env, singletonBuffer (LD (x))]
-    | Ref    (x)        -> [false, env, singletonBuffer (LDA (x))]
-    | Const  (n)        -> [false, env, singletonBuffer (CONST (n))]
-    | _                 ->  failure ("compileSM not implemented\n")
+      Skip                 -> [false, env, emptyBuffer ()]
+    | Var    (x)           -> [false, env, singletonBuffer (LD (x))]
+    | Ref    (x)           -> [false, env, singletonBuffer (LDA (x))]
+    | Const  (n)           -> [false, env, singletonBuffer (CONST (n))]
+    | Read (x)             -> [false, env, singletonBuffer (READ) <+ ST (x) <+ DROP]
+    | Write (e)            -> unary (env, e, WRITE)
+    | Ignore (e)           -> unary (env, e, DROP)
+    | Assn  (Ref(x), e)    -> unary (env, e, ST (x))
+    | Assn  (x, e)         -> binary (env, x, e, STI)
+    | Binop (op, lhs, rhs) -> binary (env, lhs, rhs, BINOP (op))
+    | Seq   (s1, s2)       -> let [s2Lab, env] = genLabel (env) in
+                              let [s2LabUsed, env, s1Code] = compile (s2Lab, env, s1) in
+                              let [labUsed, env, s2Code] = compile (lab, env, s2) in
+                              [labUsed, env, s1Code <+> label (s2Lab, s2LabUsed) <+> s2Code]
+    | If (e, s1, s2)       -> let [eLab, elseLab, env] = genLabels (env, 2) in
+                              let [eLabUsed, env, eCode] = compile (eLab, env, e) in
+                              let [_, env, s1Code] = compile (lab, env, s1) in
+                              let [_, env, s2Code] = compile (lab, env, s2) in
+                              [true, env, eCode <+> label (eLab, eLabUsed)
+                                          <+ CJMP ("z", elseLab)
+                                          <+> s1Code <+ JMP (lab)
+                                          <+ LABEL (elseLab) <+> s2Code]
+    | While (e, s)         -> let [eLab, condLab, stmtLab, env] = genLabels (env, 3) in
+                              let [eLabUsed, env, eCode] = compile (eLab, env, e) in
+                              let [_, env, sCode] = compile (condLab, env, s) in
+                              [false, env, singletonBuffer (JMP (condLab))
+                                            <+ LABEL (stmtLab) <+> sCode
+                                            <+ LABEL (condLab)
+                                            <+> eCode <+> label (eLab, eLabUsed)
+                                            <+ CJMP ("nz", stmtLab)]
+    | DoWhile (s, e)       -> let [eLab, condLab, stmtLab, env] = genLabels (env, 3) in
+                              let [condLabUsed, env, sCode] = compile (condLab, env, s) in
+                              let [eLabUsed, env, eCode] = compile (eLab, env, e) in
+                              [false, env, singletonBuffer (LABEL (stmtLab)) <+> sCode
+                                            <+> label (condLab, condLabUsed)
+                                            <+> eCode <+> label (eLab, eLabUsed)
+                                            <+ CJMP ("nz", stmtLab)]
     esac
   }
 
   case initCompEnv ().genLabel of
     [endLab, env] ->
        case compile (endLab, env, stmt) of
-         [endLabUsed, _, code] -> getBuffer $ code <+> label (endLab, endLabUsed) 
+         [endLabUsed, _, code] -> getBuffer $ code <+> label (endLab, endLabUsed)
        esac
   esac
 }
